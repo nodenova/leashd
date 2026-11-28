@@ -429,7 +429,7 @@ Deeper detail in [docs/index.md](docs/index.md).
 ## Development
 
 ```bash
-git clone git@github.com:vmehera123/leashd.git && cd leashd
+git clone git@github.com:nodenova/leashd.git && cd leashd
 uv sync
 
 make check                     # lint + format + mypy + unit tests
@@ -448,7 +448,7 @@ CI runs unit and E2E separately so Playwright setup issues don't block unit resu
 
 leashd is **stable**: the config schema and CLI follow semantic versioning, so breaking changes land only in a major release. The core (daemon, safety pipeline, Web UI, Telegram, policy engine, task orchestrator, tmux runtime) is tested at 89%+ coverage. Not recommended where an agent action could be irreversible without review.
 
-Recent releases are in [CHANGELOG.md](CHANGELOG.md). Bugs and ideas: [open an issue](https://github.com/vmehera123/leashd/issues).
+Recent releases are in [CHANGELOG.md](CHANGELOG.md). Bugs and ideas: [open an issue](https://github.com/nodenova/leashd/issues).
 
 ## License
 
