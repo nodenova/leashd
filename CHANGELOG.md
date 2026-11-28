@@ -5,6 +5,7 @@
 - **added**: a Telegram album reaches the agent as one message with every image (up to 10 files), instead of one turn per photo.
 - **added**: `leashd full-auto on` (`LEASHD_FULL_AUTO`) makes `/auto` run on Claude Code's own classifier alone, skipping leashd's policy rules; the directory sandbox and the credential deny list still apply.
 - **fixed**: `/screen` shows a button for each option of any picker on the pane (such as a paused-session dialog) plus an Esc button, so a stuck session can be cleared from the chat instead of only refreshed.
+- **fixed**: CI E2E tests run on Ubuntu 24.04, since Playwright cannot install Chromium on the Ubuntu 26.04 `ubuntu-latest` runner; repository links point at nodenova/leashd.
 - **fixed**: fewer needless prompts: `${var%%|*}`, a `done )` subshell closer and `command -v` no longer prompt on their own, a local `rsync` is not network access, `x.env.y(` is not a `.env` file, and read-only `kubectl`, `dpkg -l`, `lsb_release` and `nginx -v` count as reads.
 
 ## [2.5.1] - 2026-10-22

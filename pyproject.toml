@@ -88,10 +88,10 @@ leashd = "leashd.main:run"
 
 [project.urls]
 Homepage = "https://nodenova.co.uk/"
-Repository = "https://github.com/vmehera123/leashd"
-Documentation = "https://github.com/vmehera123/leashd/tree/main/docs"
-Changelog = "https://github.com/vmehera123/leashd/blob/main/CHANGELOG.md"
-Issues = "https://github.com/vmehera123/leashd/issues"
+Repository = "https://github.com/nodenova/leashd"
+Documentation = "https://github.com/nodenova/leashd/tree/main/docs"
+Changelog = "https://github.com/nodenova/leashd/blob/main/CHANGELOG.md"
+Issues = "https://github.com/nodenova/leashd/issues"
 
 [project.optional-dependencies]
 voice = [
