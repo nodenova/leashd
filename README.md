@@ -10,6 +10,8 @@
 <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache%202.0-blue.svg" alt="License"></a>
 </p>
 
+<p align="center">leashd is developed and maintained by <a href="https://nodenova.co.uk/">NodeNova</a>, the trading name of NOVA AI SW LIMITED, a company registered in England and Wales (no. 16962401). It is released under the Apache Licence 2.0.</p>
+
 ---
 
 leashd is a background daemon that runs Claude Code on your dev machine and puts a **three-layer safety pipeline** in front of every tool call it makes: a path sandbox, YAML policy rules, then you. Risky actions arrive as **Approve / Reject** buttons — in your browser, or on your phone's lock screen.
@@ -450,4 +452,4 @@ Recent releases are in [CHANGELOG.md](CHANGELOG.md). Bugs and ideas: [open an is
 
 ## License
 
-[Apache 2.0](LICENSE)
+[Apache 2.0](LICENSE). Copyright 2026 NOVA AI SW LIMITED (trading as NodeNova). See [NOTICE](NOTICE).
