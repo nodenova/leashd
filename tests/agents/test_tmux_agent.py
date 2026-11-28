@@ -1902,7 +1902,7 @@ class TestReuseInstruction:
         # A pane spawned in default/edit reused for /plan must re-deliver
         # the plan instruction in-band — --append-system-prompt is frozen.
         sess = _session(tmp_path, mode="plan")
-        out = TmuxAgent._reuse_instruction(sess)
+        out = TmuxAgent(_cfg(tmp_path))._reuse_instruction(sess)
         assert out is not None
         assert "[leashd]" in out
         # Some plan-mode wording from PLAN_MODE_INSTRUCTION shows through.
@@ -1915,12 +1915,25 @@ class TestReuseInstruction:
 
         sess = _session(tmp_path, mode="auto")
         sess.task_run_id = None
-        out = TmuxAgent._reuse_instruction(sess, native_auto_active=True)
+        out = TmuxAgent(_cfg(tmp_path))._reuse_instruction(
+            sess, native_auto_active=True
+        )
         assert out is not None
         # The native-auto banner should appear (specific phrase from helpers).
         assert any(
             chunk in out for chunk in NATIVE_AUTO_INSTRUCTION.splitlines() if chunk
         )
+
+    def test_full_auto_reuse_drops_the_leashd_review_banner(self, tmp_path):
+        from leashd.agents.runtimes._helpers import FULL_AUTO_INSTRUCTION
+
+        sess = _session(tmp_path, mode="auto")
+        sess.task_run_id = None
+        agent = TmuxAgent(_cfg(tmp_path).model_copy(update={"full_auto": True}))
+        out = agent._reuse_instruction(sess, native_auto_active=True)
+        assert out is not None
+        assert FULL_AUTO_INSTRUCTION in out
+        assert "leashd reviews" not in out
 
     def test_auto_mode_interactive_no_native_picks_accept_edits_banner(self, tmp_path):
         # /auto on a pane that DIDN'T get native (non-Opus) gets the
@@ -1929,7 +1942,9 @@ class TestReuseInstruction:
 
         sess = _session(tmp_path, mode="auto")
         sess.task_run_id = None
-        out = TmuxAgent._reuse_instruction(sess, native_auto_active=False)
+        out = TmuxAgent(_cfg(tmp_path))._reuse_instruction(
+            sess, native_auto_active=False
+        )
         assert out is not None
         assert any(
             chunk in out for chunk in AUTO_MODE_INSTRUCTION.splitlines() if chunk
@@ -1937,7 +1952,7 @@ class TestReuseInstruction:
 
     def test_edit_mode_uses_accept_edits_banner(self, tmp_path):
         sess = _session(tmp_path, mode="edit")
-        out = TmuxAgent._reuse_instruction(sess)
+        out = TmuxAgent(_cfg(tmp_path))._reuse_instruction(sess)
         assert out is not None
         assert "[leashd]" in out
 
@@ -1945,7 +1960,7 @@ class TestReuseInstruction:
         # Default mode, no mode_instruction, no task — nothing to re-deliver.
         sess = _session(tmp_path, mode="default")
         sess.mode_instruction = None
-        assert TmuxAgent._reuse_instruction(sess) is None
+        assert TmuxAgent(_cfg(tmp_path))._reuse_instruction(sess) is None
 
 
 # ── Concurrency limit & config propagation ───────────────────────

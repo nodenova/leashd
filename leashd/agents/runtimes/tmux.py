@@ -29,18 +29,19 @@ import structlog
 from leashd.agents.base import AgentResponse, BaseAgent
 from leashd.agents.runtimes._helpers import (
     AUTO_MODE_INSTRUCTION,
-    NATIVE_AUTO_INSTRUCTION,
     PLAN_MODE_INSTRUCTION,
     SESSION_TO_PERMISSION_MODE,
     api_error_hint,
     build_append_system_prompt,
     model_supports_native_auto,
+    native_auto_instruction,
     safe_callback,
 )
 from leashd.agents.runtimes.tmux_session import (
     PANE_GONE,
     PolicyBlock,
     get_or_create_tmux_session_manager,
+    screen_choices_id,
 )
 from leashd.exceptions import AgentError
 
@@ -425,9 +426,8 @@ class TmuxAgent(BaseAgent):
             self._config, session, native_auto=native_auto
         )
 
-    @staticmethod
     def _reuse_instruction(
-        session: Session, *, native_auto_active: bool = False
+        self, session: Session, *, native_auto_active: bool = False
     ) -> str | None:
         """Actionable guidance to re-deliver in-band when a long-lived pane is
         reused after the mode / workflow changed.
@@ -448,7 +448,9 @@ class TmuxAgent(BaseAgent):
             blocks.append(PLAN_MODE_INSTRUCTION)
         elif session.mode == "auto" and session.task_run_id is None:
             blocks.append(
-                NATIVE_AUTO_INSTRUCTION if native_auto_active else AUTO_MODE_INSTRUCTION
+                native_auto_instruction(self._config)
+                if native_auto_active
+                else AUTO_MODE_INSTRUCTION
             )
         elif session.mode in ("auto", "edit"):
             blocks.append(AUTO_MODE_INSTRUCTION)
@@ -1356,6 +1358,31 @@ class TmuxAgent(BaseAgent):
             return None
         option = self._tsm.answer_stuck_permission(cs, prompt_id, number, source="chat")
         return option.label if option is not None else None
+
+    def screen_choices(
+        self, session: Session
+    ) -> tuple[str, list[tuple[int, str]]] | None:
+        cs = self._tsm.get(session.session_id)
+        if cs is None or cs.pane_is_dead():
+            return None
+        choices = self._tsm.pane_choices(cs)
+        if not choices:
+            return None
+        return screen_choices_id(choices), [(c.number, c.label) for c in choices]
+
+    async def press_screen_choice(
+        self, session: Session, choices_id: str, number: int
+    ) -> str | None:
+        cs = self._tsm.get(session.session_id)
+        if cs is None or cs.pane_is_dead():
+            return None
+        return await self._tsm.press_pane_choice(cs, choices_id, number, source="chat")
+
+    def press_screen_escape(self, session: Session) -> bool:
+        cs = self._tsm.get(session.session_id)
+        if cs is None or cs.pane_is_dead():
+            return False
+        return self._tsm.press_pane_escape(cs, source="chat")
 
     def reject_stuck_prompt(self, session: Session, prompt_id: str) -> bool:
         cs = self._tsm.get(session.session_id)

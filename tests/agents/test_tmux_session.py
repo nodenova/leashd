@@ -40,6 +40,8 @@ from leashd.agents.runtimes.tmux_session import (
     get_or_create_tmux_session_manager,
     plan_human_typing,
     reset_tmux_session_manager,
+    screen_choices,
+    screen_choices_id,
 )
 from leashd.agents.types import PermissionAllow, PermissionDeny
 from leashd.core.config import LeashdConfig
@@ -125,6 +127,7 @@ class _StubGatekeeper:
         session_mode=None,
         task_run_id=None,
         call_id=None,
+        policies=True,
     ):
         self.calls.append((tool_name, tool_input, session_id, chat_id, session_mode))
         self.call_ids.append(call_id)
@@ -3217,6 +3220,7 @@ class _StubFloorGatekeeper:
         self.floor_result = floor_result
         self.check_calls: list[tuple] = []
         self.floor_calls: list[tuple] = []
+        self.policies: list[bool] = []
 
     async def check(
         self,
@@ -3229,8 +3233,10 @@ class _StubFloorGatekeeper:
         session_mode=None,
         task_run_id=None,
         call_id=None,
+        policies=True,
     ):
         self.check_calls.append((tool_name, session_mode))
+        self.policies.append(policies)
         return self.check_result
 
     async def check_auto_gated(
@@ -3245,8 +3251,10 @@ class _StubFloorGatekeeper:
         task_run_id=None,
         native_ask_rules=None,
         call_id=None,
+        policies=True,
     ):
         self.floor_calls.append((tool_name, session_mode))
+        self.policies.append(policies)
         return self.floor_result
 
 
@@ -3580,6 +3588,49 @@ async def test_on_permission_request_full_pipeline(cfg):
         }
     )
     assert out["hookSpecificOutput"]["decision"]["behavior"] == "deny"
+
+
+@pytest.mark.parametrize(("full_auto", "policies"), [(True, False), (False, True)])
+async def test_on_pre_tool_full_auto_skips_policies(cfg, full_auto, policies):
+    tsm = TmuxSessionManager(cfg.model_copy(update={"full_auto": full_auto}))
+    cs = _session(tsm, mode="auto")
+    tsm._by_uuid["u1"] = cs.session_id
+    gk = _StubFloorGatekeeper(floor_result=None)
+    _bind(tsm, gk)
+    await tsm.on_pre_tool(
+        {
+            "session_id": "u1",
+            "cwd": "/work",
+            "tool_name": "Bash",
+            "tool_input": {"command": "curl x"},
+            "permission_mode": "auto",
+        }
+    )
+    assert gk.policies == [policies]
+
+
+@pytest.mark.parametrize(
+    ("full_auto", "native", "policies"),
+    [(True, True, False), (True, False, True), (False, True, True)],
+)
+async def test_on_permission_request_full_auto_asks_the_human_without_policies(
+    cfg, full_auto, native, policies
+):
+    tsm = TmuxSessionManager(cfg.model_copy(update={"full_auto": full_auto}))
+    cs = _session(tsm, mode="auto")
+    cs.native_auto_active = native
+    tsm._by_uuid["u1"] = cs.session_id
+    gk = _StubFloorGatekeeper(check_result=PermissionAllow(updated_input={}))
+    _bind(tsm, gk)
+    await tsm.on_permission_request(
+        {
+            "session_id": "u1",
+            "cwd": "/work",
+            "tool_name": "Bash",
+            "tool_input": {"command": "curl x"},
+        }
+    )
+    assert gk.policies == [policies]
 
 
 async def test_on_permission_request_unresolved_denies(cfg):
@@ -11083,3 +11134,118 @@ async def test_a_panes_long_lived_tasks_do_not_log_the_first_requests_id():
 
     assert "request_id" not in seen
     assert seen["session_id"] == "s1"
+
+
+def _paused_picker(cursor: int) -> str:
+    rows = ["Switch to the other model", "Edit prompt and retry"]
+    drawn = [
+        f"  {'❯' if n == cursor else ' '} {n}. {label}"
+        for n, label in enumerate(rows, start=1)
+    ]
+    return "\n".join(
+        [
+            "─" * 60,
+            " Session paused",
+            "",
+            "  The request was stopped. Edit and retry, or switch models.",
+            "",
+            *drawn,
+            "",
+            "✻ Waiting for API response · will retry in 2m 40s",
+        ]
+    )
+
+
+class _PickerPane(_FakePane):
+    def __init__(self, cursor: int, rows: int = 2):
+        super().__init__([_paused_picker(cursor)])
+        self.cursor = cursor
+        self.rows = rows
+
+    def send_keys(self, keys, enter=False, literal=True):
+        super().send_keys(keys, enter, literal)
+        if keys == "Down":
+            self.cursor = min(self.cursor + 1, self.rows)
+        elif keys == "Up":
+            self.cursor = max(self.cursor - 1, 1)
+        elif keys == "Enter":
+            self._screens = ["⏵⏵ auto mode on (shift+tab to cycle)"]
+            return
+        self._screens = [_paused_picker(self.cursor)]
+
+
+def test_a_picker_drawn_without_a_keyboard_hint_offers_its_options(cfg):
+    """A paused-session picker sits over a retry spinner with no "Enter to
+    confirm" under it, so the dialog watcher never saw it and /screen showed
+    only Refresh: the pane stayed stuck and every message failed."""
+    tsm = TmuxSessionManager(cfg)
+    cs = _session(tsm)
+    cs.attach(object(), _PickerPane(cursor=1))
+
+    assert _detect_native_dialog(_paused_picker(1)) is None
+    assert [(c.number, c.label, c.highlighted) for c in tsm.pane_choices(cs)] == [
+        (1, "Switch to the other model", True),
+        (2, "Edit prompt and retry", False),
+    ]
+
+
+def test_a_numbered_list_in_a_reply_offers_nothing(cfg):
+    tsm = TmuxSessionManager(cfg)
+    cs = _session(tsm)
+    reply = "Two ways:\n  1. Retry\n  2. Rewrite\n\n❯ \n⏵⏵ auto mode on (shift+tab to cycle)"
+    cs.attach(object(), _FakePane([reply]))
+
+    assert screen_choices("Two ways:\n  1. Retry\n  2. Rewrite") == []
+    assert tsm.pane_choices(cs) == []
+
+
+def test_a_permission_prompt_is_not_offered_as_a_pane_choice(cfg):
+    tsm = TmuxSessionManager(cfg)
+    cs = _session(tsm)
+    cs.attach(object(), _FakePane([_divided_screen()]))
+
+    assert tsm.pane_choices(cs) == []
+
+
+async def test_a_pane_choice_walks_the_cursor_then_confirms_once(cfg, no_real_sleep):
+    tsm = TmuxSessionManager(cfg)
+    cs = _session(tsm)
+    pane = _PickerPane(cursor=1)
+    cs.attach(object(), pane)
+    shown = screen_choices_id(tsm.pane_choices(cs))
+
+    picked = await tsm.press_pane_choice(cs, shown, 2, source="chat")
+
+    assert picked == "Edit prompt and retry"
+    assert pane.sent == [("Down", False), ("Enter", False)]
+
+
+async def test_a_pane_choice_for_another_picker_presses_nothing(cfg, no_real_sleep):
+    tsm = TmuxSessionManager(cfg)
+    cs = _session(tsm)
+    pane = _PickerPane(cursor=1)
+    cs.attach(object(), pane)
+
+    assert await tsm.press_pane_choice(cs, "stale00000", 1, source="chat") is None
+    shown = screen_choices_id(tsm.pane_choices(cs))
+    assert await tsm.press_pane_choice(cs, shown, 9, source="chat") is None
+    assert pane.sent == []
+
+
+def test_escape_is_never_sent_to_the_folder_trust_gate(cfg):
+    tsm = TmuxSessionManager(cfg)
+    cs = _session(tsm)
+    trust = TmuxClaudeSession._TRUST_MARKERS[0]
+    pane = _FakePane([trust])
+    cs.attach(object(), pane)
+
+    assert tsm.press_pane_escape(cs, source="chat") is False
+    assert pane.sent == []
+
+    pane._screens = [_divided_screen()]
+    assert tsm.press_pane_escape(cs, source="chat") is False
+    assert pane.sent == []
+
+    pane._screens = [_paused_picker(1)]
+    assert tsm.press_pane_escape(cs, source="chat") is True
+    assert pane.sent == [("Escape", False)]

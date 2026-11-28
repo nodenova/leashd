@@ -31,6 +31,7 @@ leashd is controlled entirely from the command line. The `leashd` command manage
 | `leashd ssh show` | List trusted SSH hosts |
 | `leashd ssh trust <host> [-p PORT] [--full]` | Run read-only commands on the host without asking; `--full` covers every command |
 | `leashd ssh untrust <host> [-p PORT]` | Ask for every command on the host again |
+| `leashd full-auto [on\|off]` | Show or toggle full auto: `/auto` runs on Claude Code's own classifier, without leashd's policy rules |
 | `leashd model show / set <model> / clear` | Default Claude model, globally or per `--dir` / `--workspace` |
 | `leashd effort show / set <level> / clear` | Thinking effort (`low`, `medium`, `high`, `xhigh`, `max`), globally or per `--dir` / `--workspace` |
 | `leashd turns show` | Display current max turns setting |
@@ -179,6 +180,18 @@ leashd model set opus                   # alias or full id, e.g. claude-opus-5-5
 leashd model set sonnet --dir ~/api     # per-directory override
 leashd model clear --workspace my-saas  # drop a workspace override
 ```
+
+**Source:** `cli.py`
+
+## Full Auto
+
+```bash
+leashd full-auto        # show the current state
+leashd full-auto on     # /auto runs on Claude Code's own classifier alone
+leashd full-auto off    # leashd's policy rules gate /auto again
+```
+
+With full auto on, leashd's policy rules are skipped in `/auto` and you only see the prompts Claude Code raises itself. The directory sandbox and the credential deny list still apply. `/task` phases and models without Claude's native auto mode keep the full pipeline. The setting is saved to `~/.leashd/config.yaml` (`LEASHD_FULL_AUTO`) and the running daemon reloads it; an open conversation may still ask for a few commands until its claude pane restarts.
 
 **Source:** `cli.py`
 

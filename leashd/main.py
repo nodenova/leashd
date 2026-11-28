@@ -16,6 +16,7 @@ from leashd.core.config import LeashdConfig
 from leashd.exceptions import ConfigError, ConnectorError, LeashdError
 
 if TYPE_CHECKING:
+    from leashd.connectors.transcribe import Transcriber
     from leashd.storage.base import MessageStore
 
 logger = structlog.get_logger()
@@ -149,12 +150,29 @@ async def _run_cli(config: LeashdConfig) -> None:
         print("\nShutdown complete.")
 
 
+def _telegram_transcriber(config: LeashdConfig) -> Transcriber | None:
+    from leashd.connectors.transcribe import build_transcriber
+
+    transcriber = build_transcriber(
+        config.transcribe_command,
+        config.transcribe_model,
+        config.transcribe_timeout_seconds,
+    )
+    logger.info(
+        "voice_transcriber_configured",
+        transcriber=type(transcriber).__name__ if transcriber else None,
+        command=bool(config.transcribe_command),
+    )
+    return transcriber
+
+
 async def _run_telegram(config: LeashdConfig) -> None:
     from leashd.connectors.telegram import TelegramConnector
 
     connector = TelegramConnector(
         config.telegram_bot_token,  # type: ignore[arg-type]
         api_base_url=config.telegram_api_base_url,
+        transcriber=_telegram_transcriber(config),
     )
     engine = build_engine(config, connector=connector, reap_orphan_tmux=True)
     # Adopt before the hook receiver opens — see _run_cli.
@@ -297,6 +315,7 @@ async def _run_multi(config: LeashdConfig) -> None:
     telegram_connector = TelegramConnector(
         config.telegram_bot_token,  # type: ignore[arg-type]
         api_base_url=config.telegram_api_base_url,
+        transcriber=_telegram_transcriber(config),
     )
     web_connector = WebConnector(
         config, message_store=message_store, tmux_session_manager=tmux_sm

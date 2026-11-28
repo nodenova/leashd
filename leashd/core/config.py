@@ -144,6 +144,9 @@ class LeashdConfig(BaseSettings):
 
     telegram_bot_token: str | None = None
     telegram_api_base_url: str | None = None
+    transcribe_command: str | None = None
+    transcribe_model: str | None = "mlx-community/whisper-large-v3-turbo"
+    transcribe_timeout_seconds: float = 120.0
 
     web_enabled: bool = False
     web_host: str = "0.0.0.0"  # noqa: S104
@@ -160,6 +163,7 @@ class LeashdConfig(BaseSettings):
 
     # Agent mode — new/cleared sessions start here (applied by SessionManager).
     default_mode: Literal["default", "plan", "auto"] = "auto"
+    full_auto: bool = False
 
     browser_backend: Literal["playwright", "agent-browser"] = "agent-browser"
     browser_user_data_dir: str | None = None

@@ -2588,6 +2588,24 @@ class Engine:
                 await asyncio.sleep(_SCREEN_SETTLE_SECONDS)
             else:
                 header = "That prompt is no longer waiting. The screen now:\n\n"
+        elif verb == "pick" and hasattr(self.agent, "press_screen_choice"):
+            choices_id, _, number = prompt_id.strip().partition(" ")
+            picked = (
+                await self.agent.press_screen_choice(session, choices_id, int(number))
+                if number.strip().isdigit()
+                else None
+            )
+            if picked is not None:
+                header = f"✅ Picked: {picked}\n\n"
+                await asyncio.sleep(_SCREEN_SETTLE_SECONDS)
+            else:
+                header = "Those options are no longer on screen. The screen now:\n\n"
+        elif verb == "esc" and hasattr(self.agent, "press_screen_escape"):
+            if self.agent.press_screen_escape(session):
+                header = "⎋ Pressed Esc.\n\n"
+                await asyncio.sleep(_SCREEN_SETTLE_SECONDS)
+            else:
+                header = "Esc was not sent. The screen now:\n\n"
         snapshot = await capture(session)
         if not snapshot:
             return "No active claude terminal for this chat yet — send a message first."
@@ -2596,6 +2614,25 @@ class Engine:
             return text
         buttons = [[InlineButton(text="🔄 Refresh", callback_data="/screen")]]
         stuck = stuck_prompt_id(session)
+        if stuck is None and hasattr(self.agent, "press_screen_escape"):
+            buttons[0].insert(
+                0, InlineButton(text="⎋ Esc", callback_data="/screen esc")
+            )
+        screen_choices = getattr(self.agent, "screen_choices", None)
+        on_screen = (
+            screen_choices(session) if stuck is None and screen_choices else None
+        )
+        if on_screen is not None:
+            choices_id, choices = on_screen
+            buttons[:0] = [
+                [
+                    InlineButton(
+                        text=f"{number}. {label}"[:_SCREEN_BUTTON_CHARS],
+                        callback_data=f"/screen pick {choices_id} {number}",
+                    )
+                ]
+                for number, label in choices
+            ]
         if stuck is not None:
             buttons.insert(
                 0,

@@ -146,7 +146,7 @@ class TestStart:
 
         mock_builder.token.assert_called_once_with("fake:token")
         mock_builder.concurrent_updates.assert_called_once_with(True)
-        assert mock_app.add_handler.call_count == 7
+        assert mock_app.add_handler.call_count == 8
         mock_app.add_error_handler.assert_called_once()
         mock_app.initialize.assert_awaited_once()
         mock_app.start.assert_awaited_once()

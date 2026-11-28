@@ -9,6 +9,8 @@ Usage:
   python drive.py tap <message_id> <callback_data>
   python drive.py photo <path> ["<caption>"]      inject an inbound photo
   python drive.py document <path> <mime> ["<caption>"]   inject an inbound document
+  python drive.py album "<caption>" <path> <path>...     inject a photo album (one media group)
+  python drive.py voice <path> ["<caption>"]      inject a voice note (VOICE_KIND=audio for a file)
   python drive.py watch <seconds> <start_iso>   poll until the turn completes
   python drive.py calls [since]         dump recorded calls
   python drive.py buttons <message_id>
@@ -205,6 +207,19 @@ if __name__ == "__main__":
         if len(sys.argv) > 4:
             payload["caption"] = sys.argv[4]
         print(_post("/control/inject_document", payload))
+    elif cmd == "album":
+        paths = [os.path.abspath(p) for p in sys.argv[3:]]
+        print(_post("/control/inject_album", {"caption": sys.argv[2], "paths": paths}))
+    elif cmd == "voice":
+        payload = {
+            "path": os.path.abspath(sys.argv[2]),
+            "kind": os.environ.get("VOICE_KIND", "voice"),
+        }
+        if payload["kind"] == "audio":
+            payload["mime_type"] = "audio/mpeg"
+        if len(sys.argv) > 3:
+            payload["caption"] = sys.argv[3]
+        print(_post("/control/inject_voice", payload))
     elif cmd == "tap":
         print(
             _post("/control/tap", {"message_id": int(sys.argv[2]), "data": sys.argv[3]})

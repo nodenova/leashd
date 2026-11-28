@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import re
+import time
 from collections.abc import Awaitable, Callable, Coroutine
 from contextvars import ContextVar
 from dataclasses import dataclass, field
@@ -34,6 +35,7 @@ from telegram.ext import (
 
 from leashd.connectors.base import (
     ATTACHMENT_MAX_BYTES,
+    ATTACHMENT_MAX_COUNT,
     ATTACHMENT_SUPPORTED_TYPES,
     ApprovalCard,
     Attachment,
@@ -56,6 +58,7 @@ from leashd.connectors.telegram_markdown import (
     render_one,
 )
 from leashd.connectors.telegram_sessions import ChatSessionRouter
+from leashd.connectors.transcribe import Transcriber, TranscriptionError
 from leashd.core.chat_sessions import index_of
 from leashd.core.safety.gatekeeper import approve_all_group
 from leashd.exceptions import ConnectorError
@@ -69,6 +72,13 @@ _MAX_MESSAGE_LENGTH = 4000  # Telegram limit is 4096; leave buffer
 _MAX_CAPTION_LENGTH = 1024  # Bot API caption ceiling
 _MAX_UPLOAD_BYTES = 50 * 1000 * 1000  # Bot API sendDocument ceiling
 _MAX_PHOTO_BYTES = 10 * 1000 * 1000  # Bot API sendPhoto ceiling
+_MAX_DOWNLOAD_BYTES = 20 * 1000 * 1000  # Bot API getFile ceiling
+_TRANSCRIBE_HINT = (
+    "Voice messages need a local transcriber. On Apple Silicon, install the "
+    "voice extra (`uv tool install --force 'leashd[voice]'`); elsewhere set "
+    "LEASHD_TRANSCRIBE_COMMAND, for example "
+    "`whisper-cli -m /path/to/ggml-base.bin -nt -np -f {path}`. Then restart leashd."
+)
 _STOP_TIMEOUT_SECONDS = 8.0
 _PHOTO_SUFFIXES = frozenset({".jpg", ".jpeg", ".png", ".webp"})
 _MARKDOWN_SUFFIXES = frozenset({".md", ".markdown", ".mdx"})
@@ -94,6 +104,8 @@ _SCREEN_PREFIX = "/screen"
 _BACKGROUND_PREVIEW_CHARS = 280
 _DEFERRED_SUMMARY_CHARS = 120
 _DELETED_ID_MEMORY = 256
+_ALBUM_SETTLE_SECONDS = 1.2
+_ALBUM_POLL_SECONDS = 0.1
 
 _STARTUP_MAX_RETRIES = 5
 _STARTUP_BASE_DELAY = 2.0
@@ -369,11 +381,57 @@ class _Prompt:
     reissued: bool = False
 
 
+def _audio_suffix(mime_type: str | None, file_path: str | None) -> str:
+    if file_path and Path(file_path).suffix:
+        return Path(file_path).suffix
+    return {
+        "audio/ogg": ".ogg",
+        "audio/mpeg": ".mp3",
+        "audio/mp4": ".m4a",
+        "audio/x-m4a": ".m4a",
+        "audio/wav": ".wav",
+        "audio/x-wav": ".wav",
+        "audio/flac": ".flac",
+    }.get(mime_type or "", ".ogg")
+
+
+@dataclass
+class _AlbumPart:
+    message_id: int
+    caption: str
+    attachment: Attachment | None
+
+
+@dataclass
+class _PendingAlbum:
+    """An album's photos, held until the last one has arrived.
+
+    Telegram delivers an album as one update per item sharing a
+    ``media_group_id``. Routed one at a time, every photo starts or joins a
+    turn of its own, so they are collected and sent as one message once no
+    part is still downloading and none has arrived for a moment.
+    """
+
+    user_id: str
+    chat_id: str
+    settles_at: float
+    downloading: int = 0
+    parts: list[_AlbumPart] = field(default_factory=list)
+    flush: asyncio.Task[None] | None = None
+
+
 class TelegramConnector(BaseConnector):
-    def __init__(self, bot_token: str, api_base_url: str | None = None) -> None:
+    def __init__(
+        self,
+        bot_token: str,
+        api_base_url: str | None = None,
+        *,
+        transcriber: Transcriber | None = None,
+    ) -> None:
         super().__init__()
         self._token = bot_token
         self._api_base_url = api_base_url
+        self._transcriber = transcriber
         self._app: Application | None = None  # type: ignore[type-arg]
         self._cleanup_tasks: set[asyncio.Task[None]] = set()
         self._activity_message_id: dict[str, str] = {}
@@ -390,6 +448,7 @@ class TelegramConnector(BaseConnector):
         self._onscreen: dict[str, list[_Prompt]] = {}
         self._deferred_notices: dict[str, str] = {}
         self._deleted_messages: list[tuple[str, str]] = []
+        self._albums: dict[str, _PendingAlbum] = {}
 
     def _target(self, chat_id: str) -> int:
         """The real Telegram chat behind a (possibly slotted) conversation id."""
@@ -664,6 +723,9 @@ class TelegramConnector(BaseConnector):
         )
         self._app.add_handler(
             MessageHandler(filters.Document.ALL & ~filters.COMMAND, self._on_document)
+        )
+        self._app.add_handler(
+            MessageHandler((filters.VOICE | filters.AUDIO), self._on_voice)
         )
         self._app.add_handler(CallbackQueryHandler(self._on_callback_query))
         self._app.add_error_handler(self._on_error)
@@ -1568,23 +1630,180 @@ class TelegramConnector(BaseConnector):
     async def _on_photo(
         self, update: Update, _context: ContextTypes.DEFAULT_TYPE
     ) -> None:
-        if not update.message or not update.message.from_user:
+        message = update.message
+        if not message or not message.from_user or not message.photo:
             return
-        if not update.message.photo:
+        await self._receive_attachment(
+            message, str(message.from_user.id), self._download_photo
+        )
+
+    async def _on_document(
+        self, update: Update, _context: ContextTypes.DEFAULT_TYPE
+    ) -> None:
+        message = update.message
+        if not message or not message.from_user or not message.document:
+            return
+        await self._receive_attachment(
+            message, str(message.from_user.id), self._download_document
+        )
+
+    async def _on_voice(
+        self, update: Update, _context: ContextTypes.DEFAULT_TYPE
+    ) -> None:
+        message = update.message
+        if not message or not message.from_user:
+            return
+        media = message.voice or message.audio
+        if media is None or self._message_handler is None:
+            return
+        user_id = str(message.from_user.id)
+        chat_id = self._router.inbound(str(message.chat_id))
+
+        if self._transcriber is None:
+            logger.info("telegram_voice_no_transcriber", chat_id=chat_id)
+            await self.send_message(chat_id, _TRANSCRIBE_HINT)
+            return
+        if media.file_size and media.file_size > _MAX_DOWNLOAD_BYTES:
+            await self.send_message(
+                chat_id,
+                f"Voice message too large ({media.file_size / 1e6:.1f} MB). "
+                f"Maximum is {_MAX_DOWNLOAD_BYTES // 1_000_000} MB.",
+            )
             return
 
-        user_id = str(update.message.from_user.id)
-        chat_id = self._router.inbound(str(update.message.chat_id))
-        caption = update.message.caption or ""
+        await self.send_typing_indicator(chat_id)
+        try:
+            tg_file = await media.get_file()
+            data = bytes(await tg_file.download_as_bytearray())
+        except Exception:
+            logger.exception("telegram_voice_download_failed", chat_id=chat_id)
+            await self.send_message(chat_id, "Failed to download voice message.")
+            return
 
-        photo = update.message.photo[-1]
+        try:
+            transcript = await self._transcriber(
+                data, _audio_suffix(media.mime_type, tg_file.file_path)
+            )
+        except TranscriptionError as exc:
+            logger.warning(
+                "telegram_voice_transcribe_failed", chat_id=chat_id, error=str(exc)
+            )
+            await self.send_message(
+                chat_id, f"Couldn't transcribe the voice message: {exc}"
+            )
+            return
+        if not transcript:
+            await self.send_message(chat_id, "Heard nothing in that voice message.")
+            return
+
+        logger.info(
+            "telegram_voice_received",
+            user_id=user_id,
+            chat_id=chat_id,
+            file_size=len(data),
+            duration=getattr(media, "duration", None),
+            text_length=len(transcript),
+        )
+        await self.send_message(chat_id, f"🎙 {transcript}")
+        caption = (message.caption or "").strip()
+        text = f"{caption}\n\n{transcript}" if caption else transcript
+        await self.send_typing_indicator(chat_id)
+        try:
+            result = await self._message_handler(user_id, text, chat_id, [])
+            if result == "":
+                await self.delete_message(chat_id, str(message.message_id))
+        except Exception:
+            logger.exception("telegram_voice_handler_error", chat_id=chat_id)
+            await self.send_message(
+                chat_id, "An error occurred while processing your voice message."
+            )
+
+    async def _receive_attachment(
+        self,
+        message: Message,
+        user_id: str,
+        fetch: Callable[[Message, str], Awaitable[Attachment | None]],
+    ) -> None:
+        chat_id = self._router.inbound(str(message.chat_id))
+        caption = message.caption or ""
+        album = self._join_album(message, user_id, chat_id)
+        attachment: Attachment | None = None
+        try:
+            attachment = await fetch(message, chat_id)
+        finally:
+            if album is not None:
+                album.downloading -= 1
+                album.parts.append(_AlbumPart(message.message_id, caption, attachment))
+                album.settles_at = time.monotonic() + _ALBUM_SETTLE_SECONDS
+        if album is not None or attachment is None:
+            return
+        await self.send_typing_indicator(chat_id)
+        await self._route_attachment_message(
+            user_id, chat_id, caption, [attachment], [str(message.message_id)]
+        )
+
+    def _join_album(
+        self, message: Message, user_id: str, chat_id: str
+    ) -> _PendingAlbum | None:
+        group = message.media_group_id
+        if not group:
+            return None
+        key = f"{chat_id}:{group}"
+        album = self._albums.get(key)
+        if album is None:
+            album = _PendingAlbum(
+                user_id=user_id,
+                chat_id=chat_id,
+                settles_at=time.monotonic() + _ALBUM_SETTLE_SECONDS,
+            )
+            self._albums[key] = album
+            album.flush = asyncio.create_task(self._flush_album(key, album))
+        album.downloading += 1
+        return album
+
+    async def _flush_album(self, key: str, album: _PendingAlbum) -> None:
+        while album.downloading or time.monotonic() < album.settles_at:
+            await asyncio.sleep(_ALBUM_POLL_SECONDS)
+        self._albums.pop(key, None)
+        parts = sorted(album.parts, key=lambda part: part.message_id)
+        attachments = [part.attachment for part in parts if part.attachment]
+        if not attachments:
+            return
+        if len(attachments) > ATTACHMENT_MAX_COUNT:
+            await self.send_message(
+                album.chat_id,
+                f"Only the first {ATTACHMENT_MAX_COUNT} of {len(attachments)} "
+                "files were sent to the agent.",
+            )
+            attachments = attachments[:ATTACHMENT_MAX_COUNT]
+        captions = list(dict.fromkeys(p.caption.strip() for p in parts if p.caption))
+        logger.info(
+            "telegram_album_received",
+            chat_id=album.chat_id,
+            parts=len(parts),
+            attachments=len(attachments),
+            captions=len(captions),
+        )
+        await self.send_typing_indicator(album.chat_id)
+        await self._route_attachment_message(
+            album.user_id,
+            album.chat_id,
+            "\n\n".join(captions),
+            attachments,
+            [str(part.message_id) for part in parts],
+        )
+
+    async def _download_photo(
+        self, message: Message, chat_id: str
+    ) -> Attachment | None:
+        photo = message.photo[-1]
         try:
             tg_file = await photo.get_file()
             data = bytes(await tg_file.download_as_bytearray())
         except Exception:
             logger.exception("telegram_photo_download_failed", chat_id=chat_id)
             await self.send_message(chat_id, "Failed to download photo.")
-            return
+            return None
 
         if len(data) > ATTACHMENT_MAX_BYTES:
             size_mb = len(data) / (1024 * 1024)
@@ -1593,37 +1812,27 @@ class TelegramConnector(BaseConnector):
                 f"Photo too large ({size_mb:.1f} MB). Maximum is "
                 f"{ATTACHMENT_MAX_BYTES // (1024 * 1024)} MB.",
             )
-            return
-
-        filename = f"photo_{photo.file_unique_id}.jpg"
-        attachment = Attachment(filename=filename, media_type="image/jpeg", data=data)
+            return None
 
         logger.info(
             "telegram_photo_received",
-            user_id=user_id,
             chat_id=chat_id,
             file_size=len(data),
-            has_caption=bool(caption),
+            has_caption=bool(message.caption),
+            media_group_id=message.media_group_id,
+        )
+        return Attachment(
+            filename=f"photo_{photo.file_unique_id}.jpg",
+            media_type="image/jpeg",
+            data=data,
         )
 
-        message_id = str(update.message.message_id)
-        await self.send_typing_indicator(chat_id)
-        await self._route_attachment_message(
-            user_id, chat_id, caption, [attachment], message_id
-        )
-
-    async def _on_document(
-        self, update: Update, _context: ContextTypes.DEFAULT_TYPE
-    ) -> None:
-        if not update.message or not update.message.from_user:
-            return
-        doc = update.message.document
-        if not doc:
-            return
-
-        user_id = str(update.message.from_user.id)
-        chat_id = self._router.inbound(str(update.message.chat_id))
-        caption = update.message.caption or ""
+    async def _download_document(
+        self, message: Message, chat_id: str
+    ) -> Attachment | None:
+        doc = message.document
+        if doc is None:
+            return None
         mime_type = doc.mime_type or ""
 
         if mime_type not in ATTACHMENT_SUPPORTED_TYPES:
@@ -1632,7 +1841,7 @@ class TelegramConnector(BaseConnector):
                 chat_id,
                 f"Unsupported file type: {mime_type}\nSupported: {supported}",
             )
-            return
+            return None
 
         if doc.file_size and doc.file_size > ATTACHMENT_MAX_BYTES:
             size_mb = doc.file_size / (1024 * 1024)
@@ -1641,7 +1850,7 @@ class TelegramConnector(BaseConnector):
                 f"File too large ({size_mb:.1f} MB). Maximum is "
                 f"{ATTACHMENT_MAX_BYTES // (1024 * 1024)} MB.",
             )
-            return
+            return None
 
         try:
             tg_file = await doc.get_file()
@@ -1649,24 +1858,20 @@ class TelegramConnector(BaseConnector):
         except Exception:
             logger.exception("telegram_document_download_failed", chat_id=chat_id)
             await self.send_message(chat_id, "Failed to download document.")
-            return
-
-        filename = doc.file_name or f"document_{doc.file_unique_id}"
-        attachment = Attachment(filename=filename, media_type=mime_type, data=data)
+            return None
 
         logger.info(
             "telegram_document_received",
-            user_id=user_id,
             chat_id=chat_id,
             mime_type=mime_type,
             file_size=len(data),
-            has_caption=bool(caption),
+            has_caption=bool(message.caption),
+            media_group_id=message.media_group_id,
         )
-
-        message_id = str(update.message.message_id)
-        await self.send_typing_indicator(chat_id)
-        await self._route_attachment_message(
-            user_id, chat_id, caption, [attachment], message_id
+        return Attachment(
+            filename=doc.file_name or f"document_{doc.file_unique_id}",
+            media_type=mime_type,
+            data=data,
         )
 
     async def _route_attachment_message(
@@ -1675,14 +1880,19 @@ class TelegramConnector(BaseConnector):
         chat_id: str,
         caption: str,
         attachments: list[Attachment],
-        message_id: str,
+        message_ids: list[str],
     ) -> None:
         """Route a message with attachments to the correct handler.
 
         If the caption starts with a slash command (e.g. /plan), route to the
         command handler. Otherwise route to the message handler.
         """
-        text = caption.strip() if caption else "Describe this image."
+        default = (
+            "Describe this image."
+            if len(attachments) == 1
+            else ("Describe these images.")
+        )
+        text = caption.strip() or default
 
         if text.startswith("/") and self._command_handler:
             parts = text.split(maxsplit=1)
@@ -1705,7 +1915,8 @@ class TelegramConnector(BaseConnector):
                     user_id, text, chat_id, attachments
                 )
                 if result == "":
-                    await self.delete_message(chat_id, message_id)
+                    for message_id in message_ids:
+                        await self.delete_message(chat_id, message_id)
             except Exception:
                 logger.exception("telegram_attachment_message_error", chat_id=chat_id)
                 await self.send_message(
@@ -2081,7 +2292,7 @@ class TelegramConnector(BaseConnector):
             logger.exception("telegram_session_callback_error", chat_id=chat_id)
 
     async def _handle_screen_callback(self, query: CallbackQuery, data: str) -> None:
-        """Route ``/screen`` taps (Refresh, Reject prompt) to the command, which
+        """Route ``/screen`` taps (options, Esc, Refresh) to the command, which
         posts a fresh snapshot, so the tapped one is retired."""
         if not self._command_handler or not isinstance(query.message, Message):
             return

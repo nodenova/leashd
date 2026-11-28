@@ -1929,6 +1929,66 @@ class TestAutoGated:
         assert result.behavior == "deny"
 
 
+class TestFullAuto:
+    @pytest.fixture
+    def policy_gatekeeper(
+        self, sandbox, mock_audit, event_bus, policy_engine, approval_coordinator
+    ):
+        return ToolGatekeeper(
+            sandbox=sandbox,
+            audit=mock_audit,
+            event_bus=event_bus,
+            policy_engine=policy_engine,
+            approval_coordinator=approval_coordinator,
+        )
+
+    @pytest.mark.parametrize(
+        "command", ["curl http://203.0.113.5", "rm -rf /", "mkdir build"]
+    )
+    async def test_auto_gate_defers_every_policy_verdict(
+        self, policy_gatekeeper, command
+    ):
+        result = await policy_gatekeeper.check_auto_gated(
+            "Bash", {"command": command}, "s1", "c1", policies=False
+        )
+        assert result is None
+
+    async def test_auto_gate_keeps_the_sandbox(self, policy_gatekeeper):
+        result = await policy_gatekeeper.check_auto_gated(
+            "Read", {"file_path": "/etc/passwd"}, "s1", "c1", policies=False
+        )
+        assert result is not None
+        assert result.behavior == "deny"
+
+    async def test_claude_ask_goes_to_the_human_even_for_an_allow_rule(
+        self, policy_gatekeeper, mock_connector, approval_coordinator
+    ):
+        import asyncio
+
+        async def reject() -> None:
+            while not mock_connector.approval_requests:
+                await asyncio.sleep(0.01)
+            request = mock_connector.approval_requests[-1]
+            await approval_coordinator.resolve_approval(request["approval_id"], False)
+
+        task = asyncio.create_task(reject())
+        result = await policy_gatekeeper.check(
+            "Bash", {"command": "git status"}, "s1", "c1", policies=False
+        )
+        await task
+        assert result.behavior == "deny"
+        assert len(mock_connector.approval_requests) == 1
+
+    async def test_claude_ask_on_a_deny_rule_is_not_auto_denied(
+        self, policy_gatekeeper
+    ):
+        policy_gatekeeper.enable_auto_approve("c1")
+        result = await policy_gatekeeper.check(
+            "Bash", {"command": "rm -rf /"}, "s1", "c1", policies=False
+        )
+        assert result.behavior == "allow"
+
+
 class TestAutoGatedNativeAsk:
     """`check_auto_gated` + `native_ask_rules` — the auto-mode gating fix.
 

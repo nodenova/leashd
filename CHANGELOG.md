@@ -1,5 +1,12 @@
 # Changelog
 
+## [2.6.0] - 2026-11-28
+- **added**: Telegram voice notes and audio files are transcribed on your machine, echoed back as `🎙 …` and sent to the agent as text, by built-in mlx-whisper on Apple Silicon (`leashd[voice]`) or by any command set in `LEASHD_TRANSCRIBE_COMMAND`.
+- **added**: a Telegram album reaches the agent as one message with every image (up to 10 files), instead of one turn per photo.
+- **added**: `leashd full-auto on` (`LEASHD_FULL_AUTO`) makes `/auto` run on Claude Code's own classifier alone, skipping leashd's policy rules; the directory sandbox and the credential deny list still apply.
+- **fixed**: `/screen` shows a button for each option of any picker on the pane (such as a paused-session dialog) plus an Esc button, so a stuck session can be cleared from the chat instead of only refreshed.
+- **fixed**: fewer needless prompts: `${var%%|*}`, a `done )` subshell closer and `command -v` no longer prompt on their own, a local `rsync` is not network access, `x.env.y(` is not a `.env` file, and read-only `kubectl`, `dpkg -l`, `lsb_release` and `nginx -v` count as reads.
+
 ## [2.5.1] - 2026-10-22
 - **fixed**: the type check passes on Linux CI again; the macOS-only Chrome output relay now guards its kqueue use by platform.
 

@@ -1,6 +1,6 @@
 [project]
 name = "leashd"
-version = "2.5.1"
+version = "2.6.0"
 description = "Run Claude Code as a governed daemon: a real claude TUI in tmux behind a sandbox, YAML policies and human-in-the-loop approval"
 readme = "README.md"
 requires-python = ">=3.10"
@@ -91,6 +91,11 @@ Repository = "https://github.com/vmehera123/leashd"
 Documentation = "https://github.com/vmehera123/leashd/tree/main/docs"
 Changelog = "https://github.com/vmehera123/leashd/blob/main/CHANGELOG.md"
 Issues = "https://github.com/vmehera123/leashd/issues"
+
+[project.optional-dependencies]
+voice = [
+    "mlx-whisper>=0.4.3 ; platform_machine == 'arm64' and sys_platform == 'darwin'",
+]
 
 [build-system]
 requires = ["hatchling"]
@@ -189,6 +194,12 @@ ignore_missing_imports = true
 [[tool.mypy.overrides]]
 module = ["libtmux.*", "watchdog.*"]
 ignore_missing_imports = true
+
+[[tool.mypy.overrides]]
+module = ["mlx_whisper.*", "numpy.*"]
+ignore_missing_imports = true
+follow_imports = "skip"
+follow_imports_for_stubs = true
 
 [[tool.mypy.overrides]]
 module = "tests.*"

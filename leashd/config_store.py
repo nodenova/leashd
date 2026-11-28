@@ -165,6 +165,10 @@ def inject_global_config_as_env(*, force: bool = False) -> None:
     ):
         os.environ["LEASHD_MAX_TOOL_CALLS"] = str(max_tool_calls)
 
+    full_auto = data.get("full_auto")
+    if full_auto is not None and (force or "LEASHD_FULL_AUTO" not in os.environ):
+        os.environ["LEASHD_FULL_AUTO"] = str(bool(full_auto)).lower()
+
     _inject_task_orchestrator_config(data, force=force)
     _inject_browser_config(data, force=force)
     _inject_web_config(data, force=force)

@@ -185,6 +185,7 @@ def _print_resolved_config(config: LeashdConfig, yaml_data: dict[str, Any]) -> N
         "unlimited" if config.max_tool_calls == -1 else str(config.max_tool_calls)
     )
     print(f"Max tool calls: {tc_label}{tc_hint}")
+    print(f"Full auto: {'on' if config.full_auto else 'off'}")
 
     if yaml_data.get("task_orchestrator"):
         print("\nTask orchestrator: ENABLED")
@@ -862,6 +863,27 @@ def _scope_from_args(args: argparse.Namespace) -> tuple[str, str | None]:
     if ws_arg:
         return ("workspace", ws_arg)
     return ("global", None)
+
+
+def _handle_full_auto(state: str | None) -> None:
+    data = load_global_config()
+    if state is None:
+        current = bool(data.get("full_auto", _config_default("full_auto")))
+        print(f"Full auto: {'on' if current else 'off'}")
+        return
+
+    enabled = state == "on"
+    data["full_auto"] = enabled
+    save_global_config(data)
+    inject_global_config_as_env(force=True)
+    if enabled:
+        print("✓ Full auto on: /auto runs on Claude's own classifier")
+        print("  leashd's policy rules are skipped; the directory sandbox and")
+        print("  the credential deny list still apply. An open conversation can")
+        print("  still ask for a few commands until its claude pane restarts.")
+    else:
+        print("✓ Full auto off: leashd's policy rules gate /auto again")
+    _notify_daemon_reload()
 
 
 def _handle_effort(args: argparse.Namespace) -> None:
@@ -1943,6 +1965,13 @@ def main() -> None:
     ssh_untrust.add_argument("destination", help="[user@]host, as typed after `ssh`")
     ssh_untrust.add_argument("-p", "--port", type=int, help="Port, when not 22")
 
+    full_auto_parser = subparsers.add_parser(
+        "full-auto",
+        help="Show or toggle full auto: /auto runs on Claude's classifier alone, "
+        "without leashd's policy rules",
+    )
+    full_auto_parser.add_argument("state", nargs="?", choices=["on", "off"])
+
     effort_parser = subparsers.add_parser("effort", help="Manage thinking effort level")
     effort_sub = effort_parser.add_subparsers(dest="effort_command")
     effort_sub.add_parser(
@@ -2155,6 +2184,8 @@ def main() -> None:
         _handle_security(args)
     elif args.command == "ssh":
         _handle_ssh(args)
+    elif args.command == "full-auto":
+        _handle_full_auto(getattr(args, "state", None))
     elif args.command == "effort":
         _handle_effort(args)
     elif args.command == "model":

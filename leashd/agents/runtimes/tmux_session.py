@@ -1485,6 +1485,13 @@ def _selector_block_options(screen: str) -> list[tuple[int, bool, str]]:
     line, a selector never does, and that is the difference that decides it.
     """
     lines = screen.splitlines()
+    run = _bottom_numbered_run(lines)
+    if not run or not _hint_closes_block(lines, run[-1][0]):
+        return []
+    return [(num, hl, label) for _, num, hl, label in run]
+
+
+def _bottom_numbered_run(lines: list[str]) -> list[tuple[int, int, bool, str]]:
     numbered: list[tuple[int, int, bool, str]] = []
     for i, line in enumerate(lines):
         m = _NATIVE_DIALOG_OPTION_RE.match(line)
@@ -1494,7 +1501,6 @@ def _selector_block_options(screen: str) -> list[tuple[int, bool, str]]:
             )
     if not numbered:
         return []
-
     run: list[tuple[int, int, bool, str]] = [numbered[-1]]
     for prev in reversed(numbered[:-1]):
         head = run[0]
@@ -1505,9 +1511,36 @@ def _selector_block_options(screen: str) -> list[tuple[int, bool, str]]:
             break
     if len(run) < 2 or run[0][1] != 1:
         return []
-    if not _hint_closes_block(lines, run[-1][0]):
-        return []
-    return [(num, hl, label) for _, num, hl, label in run]
+    return run
+
+
+class ScreenChoice(NamedTuple):
+    number: int
+    label: str
+    highlighted: bool
+
+
+def screen_choices(screen: str) -> list[ScreenChoice]:
+    """The options of whatever selector owns the bottom of the pane.
+
+    Looser than the dialog watcher on purpose: a person asked ``/screen`` and
+    is looking at the snapshot, so a selector claude draws without a keyboard
+    hint (a paused-session picker over a retry spinner) still gets buttons.
+    A ``❯`` on one of the rows is required, which the agent's prose never has.
+    """
+    lines = screen.splitlines()
+    run = _bottom_numbered_run(lines)
+    rows = (
+        [(num, hl, label) for _, num, hl, label in run]
+        if run and any(hl for _, _, hl, _ in run)
+        else _cursor_block_options(screen)
+    )
+    return [ScreenChoice(num, " ".join(label.split()), hl) for num, hl, label in rows]
+
+
+def screen_choices_id(choices: list[ScreenChoice]) -> str:
+    joined = "\n".join(f"{c.number}.{c.label}" for c in choices)
+    return hashlib.sha256(joined.encode()).hexdigest()[:_STUCK_PERMISSION_ID_CHARS]
 
 
 def _hint_closes_block(lines: list[str], last: int) -> bool:
@@ -5066,14 +5099,19 @@ class TmuxSessionManager:
                 per_tool = set()
         return native_allow_rules(rules, per_tool)
 
+    @property
+    def full_auto(self) -> bool:
+        return getattr(self._config, "full_auto", False) is True
+
     def native_ask_for_policy(self) -> tuple[list[str], list[str]]:
         """``permissions.ask`` entries and the policy rule names they mirror.
 
         Empty when safety is unbound (tests / sandbox spawns), or when
         ``LEASHD_TMUX_NATIVE_ASK=0`` opts a session out and restores the old
-        hook-only gating.
+        hook-only gating, or when ``full_auto`` leaves every call to Claude's
+        own classifier.
         """
-        if self._gatekeeper is None:
+        if self._gatekeeper is None or self.full_auto:
             return [], []
         if os.environ.get("LEASHD_TMUX_NATIVE_ASK", "").strip().lower() in (
             "0",
@@ -6095,6 +6133,7 @@ class TmuxSessionManager:
                     task_run_id=cs.task_run_id,
                     native_ask_rules=cs.native_ask_rules,
                     call_id=tool_use_id or None,
+                    policies=not (auto_passthrough and self.full_auto),
                 )
                 if gated is None:
                     return _hook_passthrough()
@@ -6149,6 +6188,14 @@ class TmuxSessionManager:
         # dedup in _hook_to_permreq strips the reason, so nothing reached the
         # model and the pane hung.)
         return _permission_to_hook(decision)
+
+    @staticmethod
+    def _runs_native_auto(cs: TmuxClaudeSession) -> bool:
+        return (
+            cs.native_auto_active
+            and cs.mode == "auto"
+            and (cs.task_run_id is None or cs.native_auto_allowed)
+        )
 
     def _record_tool_finished(
         self, cs: TmuxClaudeSession, body: dict[str, Any], *, succeeded: bool
@@ -6289,6 +6336,79 @@ class TmuxSessionManager:
             label=option.label,
         )
         return option
+
+    def pane_choices(self, cs: TmuxClaudeSession) -> list[ScreenChoice]:
+        """Options of a selector on the pane that a person may pick from ``/screen``.
+
+        Permission prompts are left out: the approval card or the stuck-prompt
+        buttons answer those, so a tap here never says "Yes" past the gate.
+        """
+        screen = cs.capture()
+        if _shows_permission_prompt(screen) or cs._composer_accepts_input(screen):
+            return []
+        return screen_choices(screen)
+
+    async def press_pane_choice(
+        self, cs: TmuxClaudeSession, choices_id: str, number: int, *, source: str
+    ) -> str | None:
+        """Move the highlight onto option ``number`` and confirm it with Enter.
+
+        ``choices_id`` binds the tap to the selector it was shown under; a
+        different one on screen by then is left alone. Walking the cursor and
+        pressing Enter once commits every selector shape the same way, where a
+        digit commits some outright and a following Enter would leak past them.
+        """
+        for _ in range(_DIALOG_NAV_MAX_STEPS):
+            choices = self.pane_choices(cs)
+            if not choices or screen_choices_id(choices) != choices_id:
+                return None
+            target = next((c for c in choices if c.number == number), None)
+            current = next((c for c in choices if c.highlighted), None)
+            if target is None or current is None:
+                return None
+            try:
+                if current.number == number:
+                    cs.send_keys("Enter", literal=False)
+                    logger.info(
+                        "tmux_pane_choice_pressed",
+                        session_id=cs.session_id,
+                        chat_id=cs.chat_id,
+                        tmux_name=cs.tmux_name,
+                        source=source,
+                        option=number,
+                        label=target.label,
+                    )
+                    return target.label
+                cs.send_keys("Down" if number > current.number else "Up", literal=False)
+            except AgentError:
+                return None
+            await asyncio.sleep(_DIALOG_NAV_STEP_DELAY_S)
+        return None
+
+    def press_pane_escape(self, cs: TmuxClaudeSession, *, source: str) -> bool:
+        """Send Escape to the pane.
+
+        Not on the folder-trust gate, where it quits claude, and not on a
+        permission prompt, which the approval card or the stuck-prompt Reject
+        answers.
+        """
+        screen = cs.capture()
+        if any(m in screen for m in TmuxClaudeSession._TRUST_MARKERS):
+            return False
+        if cs._live_perm_dialog(screen) is not None:
+            return False
+        try:
+            cs.send_keys("Escape", literal=False)
+        except AgentError:
+            return False
+        logger.info(
+            "tmux_pane_escape_pressed",
+            session_id=cs.session_id,
+            chat_id=cs.chat_id,
+            tmux_name=cs.tmux_name,
+            source=source,
+        )
+        return True
 
     def spawn_orphaned_permission_regate(
         self, cs: TmuxClaudeSession
@@ -6558,6 +6678,7 @@ class TmuxSessionManager:
             task_run_id=cs.task_run_id,
             call_id=str(body.get("tool_use_id") or "")
             or cs.hooked_call_id(tool_name, tool_input),
+            policies=not (self.full_auto and self._runs_native_auto(cs)),
         )
         hook_out = _permission_to_hook(result)
         swapped = _deny_without_ending_the_turn(tool_name, tool_input, hook_out)

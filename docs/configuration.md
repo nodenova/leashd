@@ -53,7 +53,7 @@ Each layer overrides the one before it: `~/.leashd/config.yaml` → `.env` → e
 | Variable | Type | Default | Description |
 |---|---|---|---|
 | `LEASHD_POLICY_FILES` | `list[Path]` | `[]` | Comma-separated paths to YAML policy files. Loaded in order; later files can override settings. |
-| `LEASHD_APPROVAL_TIMEOUT_SECONDS` | `int` | `300` | Seconds to wait for human approval before defaulting to deny |
+| `LEASHD_APPROVAL_TIMEOUT_SECONDS` | `int \| None` | `None` | Seconds to wait for human approval before defaulting to deny. Unset waits indefinitely |
 | `LEASHD_INTERACTION_TIMEOUT_SECONDS` | `int \| None` | `None` | Seconds to wait for user response to questions and plan reviews. `None` = wait indefinitely. |
 
 ### Authentication & Rate Limiting
@@ -69,6 +69,9 @@ Each layer overrides the one before it: `~/.leashd/config.yaml` → `.env` → e
 | Variable | Type | Default | Description |
 |---|---|---|---|
 | `LEASHD_TELEGRAM_BOT_TOKEN` | `str \| None` | `None` | Telegram bot API token. If set, runs with Telegram connector. If unset, runs CLI REPL. |
+| `LEASHD_TRANSCRIBE_COMMAND` | `str \| None` | `None` | Local command that turns a Telegram voice note or audio file into text, e.g. `whisper-cli -m ~/models/ggml-base.bin -nt -np -f {path}`. `{path}` is the audio file (appended when absent), `{dir}` an empty directory it may write `.txt` output into; the transcript is stdout, else those files. It takes precedence over the built-in model. Unset, leashd uses `LEASHD_TRANSCRIBE_MODEL` when the `voice` extra is installed, else voice messages get a reply explaining how to enable them. Claude Code has no audio input (`/voice` is microphone dictation only), so transcription happens before the agent. |
+| `LEASHD_TRANSCRIBE_MODEL` | `str \| None` | `mlx-community/whisper-large-v3-turbo` | Whisper model the built-in transcriber runs in-process through mlx-whisper (Apple Silicon, `uv tool install 'leashd[voice]'`, needs ffmpeg). Loaded on the first voice note (about 20s) and kept in memory, so later notes take a couple of seconds. Any mlx-community Whisper repo or local path works. |
+| `LEASHD_TRANSCRIBE_TIMEOUT_SECONDS` | `float` | `120.0` | Time limit for one transcription. |
 
 ### WebUI
 
@@ -93,7 +96,8 @@ Each layer overrides the one before it: `~/.leashd/config.yaml` → `.env` → e
 
 | Variable | Type | Default | Description |
 |---|---|---|---|
-| `LEASHD_DEFAULT_MODE` | `str` | `"default"` | Default session mode: `"default"` (balanced), `"plan"` (review before execute), or `"auto"` (implement directly) |
+| `LEASHD_DEFAULT_MODE` | `str` | `"auto"` | Default session mode: `"default"` (balanced), `"plan"` (review before execute), or `"auto"` (implement directly) |
+| `LEASHD_FULL_AUTO` | `bool` | `false` | `/auto` runs on Claude Code's own classifier alone: leashd's policy rules (deny, require_approval and the mirrored `permissions.ask` list) are skipped, and only Claude's own permission prompts reach you. The directory sandbox and the credential deny list still apply. Applies to sessions on Claude's native auto mode; `/task` phases and models without native auto keep the full pipeline. Toggle with `leashd full-auto on\|off`. |
 
 ### Browser
 
@@ -115,15 +119,17 @@ Each layer overrides the one before it: `~/.leashd/config.yaml` → `.env` → e
 | Variable | Type | Default | Description |
 |---|---|---|---|
 | `LEASHD_STREAMING_ENABLED` | `bool` | `True` | Enable real-time message streaming to connector |
-| `LEASHD_STREAMING_THROTTLE_SECONDS` | `float` | `1.5` | Minimum interval between streaming updates |
+| `LEASHD_STREAMING_THROTTLE_SECONDS` | `float` | `0.15` | Minimum interval between streaming updates |
 
 ### Task Orchestration
 
 | Variable | Type | Default | Description |
 |---|---|---|---|
 | `LEASHD_TASK_ORCHESTRATOR` | `bool` | `false` | Enable the multi-phase task orchestrator. When enabled, `/task` commands drive spec→explore→validate→plan→implement→test→PR workflows. |
-| `LEASHD_TASK_MAX_RETRIES` | `int` | `3` | Maximum test-failure retries per task before escalating to the user |
-| `LEASHD_TASK_PHASE_TIMEOUT_SECONDS` | `int` | `1800` | Maximum seconds per phase (default 30 minutes). Phases that exceed this timeout are marked as failed. |
+| `LEASHD_TASK_IMPLEMENT_MAX_RETRIES` | `int` | `1` | Reruns of the implement phase after a Claude CLI error before the task escalates to you |
+| `LEASHD_TASK_VERIFY_MAX_RETRIES` | `int` | `1` | Reruns of the verify phase when it fails or skips the visual check, before the task escalates to you |
+| `LEASHD_TASK_REVIEW_MAX_LOOPBACKS` | `int` | `1` | Times the opt-in review may send the task back to implement on a CRITICAL finding |
+| `LEASHD_TASK_PHASE_TIMEOUT_SECONDS` | `int` | `0` | Maximum seconds per phase; `0` disables the cap. Phases that exceed it are marked as failed. |
 
 See [Autonomous Mode](autonomous-mode.md#task-orchestrator) for the full task orchestrator reference.
 
@@ -237,7 +243,7 @@ LEASHD_BROWSER_USER_DATA_DIR=~/.leashd/browser-profile
 
 # Task Orchestration
 LEASHD_TASK_ORCHESTRATOR=false
-LEASHD_TASK_MAX_RETRIES=3
+LEASHD_TASK_IMPLEMENT_MAX_RETRIES=1
 LEASHD_TASK_PHASE_TIMEOUT_SECONDS=1800
 
 # Logging

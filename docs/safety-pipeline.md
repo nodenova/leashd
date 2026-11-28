@@ -136,7 +136,7 @@ sequenceDiagram
 
 ### Timeout Behavior
 
-If the user does not respond within the timeout period (configurable via `LEASHD_APPROVAL_TIMEOUT_SECONDS`, default 300s), the approval defaults to **deny**. This is the safe default — silence means no.
+If you set `LEASHD_APPROVAL_TIMEOUT_SECONDS` and nobody answers in time, the approval defaults to **deny**. Unset (the default), leashd waits indefinitely. This is the safe default — silence means no.
 
 ### `PendingApproval` Tracking
 

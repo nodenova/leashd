@@ -1,5 +1,6 @@
 """Tests for file upload / attachment support across the pipeline."""
 
+import asyncio
 import base64
 from unittest.mock import AsyncMock, MagicMock
 
@@ -146,10 +147,17 @@ class TestTelegramPhotoHandler:
         return conn
 
     def _make_update(
-        self, *, photo_data=b"\x89PNG", caption=None, file_size=100, message_id=999
+        self,
+        *,
+        photo_data=b"\x89PNG",
+        caption=None,
+        file_size=100,
+        message_id=999,
+        media_group_id=None,
+        unique_id="abc123",
     ):
         photo = MagicMock()
-        photo.file_unique_id = "abc123"
+        photo.file_unique_id = unique_id
         photo.file_size = file_size
 
         tg_file = AsyncMock()
@@ -162,6 +170,7 @@ class TestTelegramPhotoHandler:
         message.chat_id = 100
         message.message_id = message_id
         message.caption = caption
+        message.media_group_id = media_group_id
         message.photo = [MagicMock(), photo]  # smallest + largest
 
         update = MagicMock()
@@ -243,6 +252,87 @@ class TestTelegramPhotoHandler:
 
         connector.delete_message.assert_not_awaited()
 
+    async def test_album_reaches_the_agent_as_one_message(self, connector):
+        handler = AsyncMock(return_value="ok")
+        connector.set_message_handler(handler)
+
+        updates = [
+            self._make_update(
+                caption="compare these" if mid == 11 else None,
+                message_id=mid,
+                media_group_id="album-1",
+                unique_id=f"p{mid}",
+            )
+            for mid in (12, 11, 13)
+        ]
+        await asyncio.gather(*(connector._on_photo(u, MagicMock()) for u in updates))
+        handler.assert_not_awaited()
+
+        await asyncio.wait_for(_album_flushed(connector), timeout=5)
+
+        handler.assert_awaited_once()
+        _, text, chat_id, attachments = handler.call_args[0]
+        assert text == "compare these"
+        assert chat_id == "100"
+        assert [a.filename for a in attachments] == [
+            "photo_p11.jpg",
+            "photo_p12.jpg",
+            "photo_p13.jpg",
+        ]
+
+    async def test_album_waits_for_a_slow_download(self, connector):
+        handler = AsyncMock(return_value="ok")
+        connector.set_message_handler(handler)
+        release = asyncio.Event()
+
+        fast = self._make_update(message_id=1, media_group_id="g", unique_id="a")
+        slow = self._make_update(message_id=2, media_group_id="g", unique_id="b")
+        slow_file = await slow.message.photo[-1].get_file()
+
+        async def slow_download():
+            await release.wait()
+            return bytearray(b"\x89PNG")
+
+        slow_file.download_as_bytearray = slow_download
+        slow.message.photo[-1].get_file = AsyncMock(return_value=slow_file)
+
+        await connector._on_photo(fast, MagicMock())
+        slow_task = asyncio.create_task(connector._on_photo(slow, MagicMock()))
+        await asyncio.sleep(1.6)
+        handler.assert_not_awaited()
+
+        release.set()
+        await slow_task
+        await asyncio.wait_for(_album_flushed(connector), timeout=5)
+
+        handler.assert_awaited_once()
+        _, text, _, attachments = handler.call_args[0]
+        assert text == "Describe these images."
+        assert len(attachments) == 2
+
+    async def test_album_consumed_deletes_every_part(self, connector):
+        handler = AsyncMock(return_value="")
+        connector.set_message_handler(handler)
+        connector.delete_message = AsyncMock()
+
+        for mid in (5, 6):
+            await connector._on_photo(
+                self._make_update(
+                    message_id=mid, media_group_id="g", unique_id=f"u{mid}"
+                ),
+                MagicMock(),
+            )
+        await asyncio.wait_for(_album_flushed(connector), timeout=5)
+
+        assert connector.delete_message.await_args_list == [
+            (("100", "5"),),
+            (("100", "6"),),
+        ]
+
+
+async def _album_flushed(connector):
+    await asyncio.gather(*(album.flush for album in connector._albums.values()))
+
 
 class TestTelegramDocumentHandler:
     @pytest.fixture
@@ -272,6 +362,7 @@ class TestTelegramDocumentHandler:
         message.from_user.id = 42
         message.chat_id = 100
         message.caption = None
+        message.media_group_id = None
         message.document = doc
 
         update = MagicMock()
@@ -305,6 +396,103 @@ class TestTelegramDocumentHandler:
         await connector._on_document(update, context)
 
         connector._app.bot.send_message.assert_awaited()
+
+
+class TestTelegramVoiceHandler:
+    def _connector(self, transcriber=None):
+        from leashd.connectors.telegram import TelegramConnector
+
+        conn = TelegramConnector("fake-token", transcriber=transcriber)
+        conn._app = MagicMock()
+        conn._app.bot = AsyncMock()
+        conn.send_message = AsyncMock()
+        return conn
+
+    def _make_update(self, *, caption=None, file_size=2000):
+        tg_file = AsyncMock()
+        tg_file.file_path = "voice/file_7.oga"
+        tg_file.download_as_bytearray = AsyncMock(return_value=bytearray(b"OggS"))
+        voice = MagicMock()
+        voice.file_size = file_size
+        voice.mime_type = "audio/ogg"
+        voice.duration = 3
+        voice.get_file = AsyncMock(return_value=tg_file)
+
+        message = MagicMock()
+        message.from_user.id = 42
+        message.chat_id = 100
+        message.message_id = 55
+        message.caption = caption
+        message.voice = voice
+        update = MagicMock()
+        update.message = message
+        return update
+
+    async def test_transcript_is_echoed_and_sent_to_the_agent(self):
+        seen = {}
+
+        async def fake_transcriber(audio, suffix):
+            seen.update(audio=audio, suffix=suffix)
+            return "add a health check"
+
+        conn = self._connector(fake_transcriber)
+        handler = AsyncMock(return_value="ok")
+        conn.set_message_handler(handler)
+
+        await conn._on_voice(self._make_update(), MagicMock())
+
+        assert seen == {"audio": b"OggS", "suffix": ".oga"}
+        conn.send_message.assert_any_await("100", "🎙 add a health check")
+        handler.assert_awaited_once_with("42", "add a health check", "100", [])
+
+    async def test_caption_leads_the_transcript(self):
+        async def fake_transcriber(*_args):
+            return "the login page"
+
+        conn = self._connector(fake_transcriber)
+        handler = AsyncMock(return_value="ok")
+        conn.set_message_handler(handler)
+
+        await conn._on_voice(self._make_update(caption="/plan"), MagicMock())
+
+        assert handler.call_args[0][1] == "/plan\n\nthe login page"
+
+    async def test_without_a_transcriber_the_user_is_told_how_to_set_one(self):
+        conn = self._connector()
+        handler = AsyncMock()
+        conn.set_message_handler(handler)
+
+        await conn._on_voice(self._make_update(), MagicMock())
+
+        handler.assert_not_awaited()
+        hint = conn.send_message.call_args[0][1]
+        assert "leashd[voice]" in hint
+        assert "LEASHD_TRANSCRIBE_COMMAND" in hint
+
+    async def test_transcription_failure_is_reported_not_sent(self):
+        from leashd.connectors.transcribe import TranscriptionError
+
+        async def failing(*_args):
+            raise TranscriptionError("exit 1: no model")
+
+        conn = self._connector(failing)
+        handler = AsyncMock()
+        conn.set_message_handler(handler)
+
+        await conn._on_voice(self._make_update(), MagicMock())
+
+        handler.assert_not_awaited()
+        assert "exit 1: no model" in conn.send_message.call_args[0][1]
+
+    async def test_oversized_voice_is_refused_before_download(self):
+        conn = self._connector(AsyncMock(return_value="unused"))
+        conn.set_message_handler(AsyncMock())
+        update = self._make_update(file_size=25_000_000)
+
+        await conn._on_voice(update, MagicMock())
+
+        update.message.voice.get_file.assert_not_awaited()
+        assert "too large" in conn.send_message.call_args[0][1]
 
 
 # ── Engine attachment threading ─────────────────────────────────

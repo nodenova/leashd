@@ -416,11 +416,15 @@ _CASE_PATTERN_RE = re.compile(
 )
 
 
-def split_pipeline_stages(segment: str) -> list[str]:
+_FUNSUB_OPENERS = frozenset({"", " ", "\t", "\n", "|"})
+
+
+def split_pipeline_stages(segment: str, *, track_expansions: bool = True) -> list[str]:
     stages: list[str] = []
     current: list[str] = []
     in_single = in_double = in_backtick = escaped = False
     depth = 0
+    expansion_depth = 0
     i = 0
     while i < len(segment):
         ch = segment[i]
@@ -439,6 +443,20 @@ def split_pipeline_stages(segment: str) -> list[str]:
             in_backtick = not in_backtick
         elif in_backtick:
             pass
+        elif (
+            track_expansions
+            and ch == "$"
+            and following == "{"
+            and segment[i + 2 : i + 3] not in _FUNSUB_OPENERS
+        ):
+            expansion_depth += 1
+            current.append("${")
+            i += 2
+            continue
+        elif ch == "}" and expansion_depth:
+            expansion_depth -= 1
+        elif expansion_depth:
+            pass
         elif ch == "(":
             depth += 1
         elif ch == ")":
@@ -456,6 +474,8 @@ def split_pipeline_stages(segment: str) -> list[str]:
             continue
         current.append(ch)
         i += 1
+    if expansion_depth:
+        return split_pipeline_stages(segment, track_expansions=False)
     stages.append("".join(current).strip())
     return [stage for stage in stages if stage]
 
@@ -558,7 +578,7 @@ _ENV_ASSIGN_PREFIX_RE = re.compile(
 )
 _KEYWORD_PREFIX_RE = re.compile(r"^(?:do|then|else|elif|if|while|until|!)\s+(?=\S)")
 _RUNNER_PREFIX_RE = re.compile(
-    r"^(?:command|exec|nohup|time|stdbuf|nice)\s+(?=\S)"
+    r"^(?:command(?!\s+-[vV]\b)|exec|nohup|time|stdbuf|nice)\s+(?=\S)"
     r"|^env(?:\s+(?:-[iv0]+|-u\s*[A-Za-z_]\w*|--unset=[A-Za-z_]\w*|-C\s*\S+|--chdir=\S+))*"
     r"\s+(?=[^\s|;&])"
     r"|^xargs(?:\s+(?:-[0rtpxo]+|-[ILnPsdEa]\s*\S+|--null|--no-run-if-empty|--verbose))*"
@@ -619,7 +639,7 @@ _EXPORTABLE_NAME = (
 )
 _EXPORTED_ASSIGNMENT = _EXPORTABLE_NAME + r"(?:=" + _INERT_VALUE + r")?"
 _SHELL_CONTROL_SEGMENT_RE = re.compile(
-    r"^(?:done|fi|esac|do|then|else|;;|\{|\}|\)|break|continue|:|"
+    r"^(?:(?:done|fi|esac|\}|\))(?:\s*[)}])*|do|then|else|;;|\{|break|continue|:|"
     r"(?:exit|return)(?:\s+\d+)?|"
     r"for\s+[A-Za-z_][A-Za-z0-9_]*\s+in(?:\s.*)?|"
     r"case\s+(?:\"[^\"`]*\"|[^\s`;|&<>()]+)\s+in|"

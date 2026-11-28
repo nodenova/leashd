@@ -76,6 +76,18 @@ NATIVE_AUTO_INSTRUCTION = (
     "to it, and parse JSON with jq rather than python -c. " + _DIRECT_EDIT_RULES
 )
 
+FULL_AUTO_INSTRUCTION = (
+    "Auto mode: implement directly. Claude Code's auto policy decides which "
+    "actions run without asking. " + _DIRECT_EDIT_RULES
+)
+
+
+def native_auto_instruction(config: LeashdConfig) -> str:
+    if config.full_auto is True:
+        return FULL_AUTO_INSTRUCTION
+    return NATIVE_AUTO_INSTRUCTION
+
+
 UV_PROJECT_GUIDANCE = (
     "This is a uv-managed Python project: run Python and tools through "
     "`uv run …` and add dependencies with `uv add`. Global `python3`, `pip` "
@@ -264,7 +276,9 @@ def build_append_system_prompt(
         and session.mode == "auto"
         and (session.task_run_id is None or session.native_auto_allowed)
     ):
-        system_prompt = prepend_instruction(NATIVE_AUTO_INSTRUCTION, system_prompt)
+        system_prompt = prepend_instruction(
+            native_auto_instruction(config), system_prompt
+        )
     elif session.mode in ("auto", "edit"):
         system_prompt = prepend_instruction(AUTO_MODE_INSTRUCTION, system_prompt)
     if session.mode_instruction:

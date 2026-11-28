@@ -16,7 +16,7 @@ class ApprovalResolver(Protocol):
 
 
 ATTACHMENT_MAX_BYTES = 10 * 1024 * 1024  # 10 MB per file
-ATTACHMENT_MAX_COUNT = 5
+ATTACHMENT_MAX_COUNT = 10
 ATTACHMENT_SUPPORTED_TYPES = frozenset(
     {
         "image/jpeg",

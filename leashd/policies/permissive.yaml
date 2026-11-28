@@ -75,7 +75,7 @@ rules:
   - name: credential-bash
     tool: Bash
     command_patterns:
-      - "\\.env\\b(?!\\.(example|sample|template|dist))"
+      - "\\.env\\b(?!\\.(example|sample|template|dist))(?!(?:\\.\\w+)+\\s*\\()"
       - "\\.ssh/"
       - "\\.aws/"
       - "\\.gnupg/"

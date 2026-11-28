@@ -47,6 +47,8 @@ TASK_ORCH=0 DEFAULT_MODE=auto APPROVED_DIR=/path/to/a/trusted/repo \
 uv run python scripts/_harness/drive.py msg "hello"
 uv run python scripts/_harness/drive.py cmd "auto add a health check endpoint"
 uv run python scripts/_harness/drive.py cmd "task add a health check endpoint"
+uv run python scripts/_harness/drive.py album "<caption>" a.jpg b.jpg c.jpg   # one media group, caption on the first
+uv run python scripts/_harness/drive.py voice note.oga ["<caption>"]  # VOICE_KIND=audio sends it as an audio file
 uv run python scripts/_harness/drive.py tap <message_id> <callback_data>   # press an inline button
 uv run python scripts/_harness/drive.py calls [since]    # streaming timeline of outbound calls
 uv run python scripts/_harness/drive.py buttons <message_id>   # inline buttons on a message

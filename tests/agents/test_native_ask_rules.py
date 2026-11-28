@@ -421,6 +421,15 @@ class TestManagedSettings:
         assert "Bash(git push *)" in perms["ask"]
         assert perms["deny"], "the credential floor must survive alongside the ask list"
 
+    def test_full_auto_writes_no_ask_list(self, cfg, policy_engine):
+        tsm = TmuxSessionManager(cfg.model_copy(update={"full_auto": True}))
+        tsm._gatekeeper = _PolicyStubGatekeeper(policy_engine)
+        perms = json.loads(
+            tsm.write_managed_settings("s1", chat_id="c1", perm_mode="auto").read_text()
+        )["permissions"]
+        assert "ask" not in perms
+        assert perms["deny"]
+
     def test_ask_list_is_auto_mode_only(self, cfg, policy_engine):
         """Every other perm_mode already raises a native prompt claude blocks
         on, so the hook gates there on its own — adding ask rules would only

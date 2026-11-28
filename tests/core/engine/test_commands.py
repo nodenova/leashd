@@ -4466,6 +4466,131 @@ class TestNativeCommandPassthrough:
         assert agent.rejected == [tapped]
         assert mock_connector.sent_messages[-1]["text"].startswith(header)
 
+    @staticmethod
+    def _picker_agent(stuck: str | None = None):
+        agent = TestNativeCommandPassthrough._stuck_agent(stuck)
+        agent.picked = []
+        agent.escapes = 0
+        options = [(1, "Switch model"), (2, "Edit prompt and retry")]
+
+        async def press_screen_choice(session, choices_id, number):
+            agent.picked.append((choices_id, number))
+            return dict(options).get(number) if choices_id == "pick01" else None
+
+        def press_screen_escape(session):
+            agent.escapes += 1
+            return True
+
+        agent.screen_choices = lambda session: ("pick01", options)
+        agent.press_screen_choice = press_screen_choice
+        agent.press_screen_escape = press_screen_escape
+        return agent
+
+    async def test_screen_offers_the_options_of_any_picker_on_the_pane(
+        self, config, audit_logger, policy_engine, mock_connector
+    ):
+        """A paused-session picker is no permission prompt, so /screen showed it
+        with Refresh alone and nothing on it could be chosen."""
+        eng = Engine(
+            connector=mock_connector,
+            agent=self._picker_agent(),
+            config=config,
+            session_manager=SessionManager(),
+            policy_engine=policy_engine,
+            audit=audit_logger,
+        )
+
+        await eng.handle_command("user1", "screen", "", "chat1")
+
+        sent = mock_connector.sent_messages[-1]
+        buttons = [(b.text, b.callback_data) for row in sent["buttons"] for b in row]
+        assert buttons == [
+            ("1. Switch model", "/screen pick pick01 1"),
+            ("2. Edit prompt and retry", "/screen pick pick01 2"),
+            ("⎋ Esc", "/screen esc"),
+            ("🔄 Refresh", "/screen"),
+        ]
+
+    async def test_screen_pick_presses_the_option_tapped(
+        self, config, audit_logger, policy_engine, mock_connector, monkeypatch
+    ):
+        monkeypatch.setattr("leashd.core.engine._SCREEN_SETTLE_SECONDS", 0)
+        agent = self._picker_agent()
+        eng = Engine(
+            connector=mock_connector,
+            agent=agent,
+            config=config,
+            session_manager=SessionManager(),
+            policy_engine=policy_engine,
+            audit=audit_logger,
+        )
+
+        await eng.handle_command("user1", "screen", "pick pick01 2", "chat1")
+
+        assert agent.picked == [("pick01", 2)]
+        assert mock_connector.sent_messages[-1]["text"].startswith(
+            "✅ Picked: Edit prompt and retry\n\n🖥 claude terminal"
+        )
+
+    @pytest.mark.parametrize("args", ["pick stale9 1", "pick pick01 x", "pick"])
+    async def test_screen_pick_for_options_that_are_gone(
+        self, config, audit_logger, policy_engine, mock_connector, args
+    ):
+        eng = Engine(
+            connector=mock_connector,
+            agent=self._picker_agent(),
+            config=config,
+            session_manager=SessionManager(),
+            policy_engine=policy_engine,
+            audit=audit_logger,
+        )
+
+        await eng.handle_command("user1", "screen", args, "chat1")
+
+        assert mock_connector.sent_messages[-1]["text"].startswith(
+            "Those options are no longer on screen."
+        )
+
+    async def test_screen_esc_presses_escape(
+        self, config, audit_logger, policy_engine, mock_connector, monkeypatch
+    ):
+        monkeypatch.setattr("leashd.core.engine._SCREEN_SETTLE_SECONDS", 0)
+        agent = self._picker_agent()
+        eng = Engine(
+            connector=mock_connector,
+            agent=agent,
+            config=config,
+            session_manager=SessionManager(),
+            policy_engine=policy_engine,
+            audit=audit_logger,
+        )
+
+        await eng.handle_command("user1", "screen", "esc", "chat1")
+
+        assert agent.escapes == 1
+        assert mock_connector.sent_messages[-1]["text"].startswith("⎋ Pressed Esc.")
+
+    async def test_a_stuck_permission_prompt_keeps_its_own_buttons(
+        self, config, audit_logger, policy_engine, mock_connector
+    ):
+        eng = Engine(
+            connector=mock_connector,
+            agent=self._picker_agent(stuck="abc123"),
+            config=config,
+            session_manager=SessionManager(),
+            policy_engine=policy_engine,
+            audit=audit_logger,
+        )
+
+        await eng.handle_command("user1", "screen", "", "chat1")
+
+        payloads = [
+            b.callback_data
+            for row in mock_connector.sent_messages[-1]["buttons"]
+            for b in row
+        ]
+        assert payloads == ["/screen reject abc123", "/screen"]
+
     async def test_screen_command_without_runtime_support(
         self, config, audit_logger, policy_engine, mock_connector
     ):

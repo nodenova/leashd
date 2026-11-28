@@ -251,7 +251,7 @@ stateDiagram-v2
 | Subscribes to | `TASK_SUBMITTED`, `SESSION_COMPLETED`, `MESSAGE_IN` |
 | Emits | `TASK_PHASE_CHANGED`, `TASK_COMPLETED`, `TASK_FAILED`, `TASK_ESCALATED`, `TASK_CANCELLED`, `TASK_RESUMED` |
 | Auto-approves | Write, Edit, NotebookEdit during `auto` mode phases |
-| Config | `LEASHD_TASK_ORCHESTRATOR` (enable), `LEASHD_TASK_MAX_RETRIES`, `LEASHD_TASK_PHASE_TIMEOUT_SECONDS` |
+| Config | `LEASHD_TASK_ORCHESTRATOR` (enable), `LEASHD_TASK_IMPLEMENT_MAX_RETRIES`, `LEASHD_TASK_VERIFY_MAX_RETRIES`, `LEASHD_TASK_REVIEW_MAX_LOOPBACKS`, `LEASHD_TASK_PHASE_TIMEOUT_SECONDS` |
 
 The orchestrator uses `KeyedAsyncQueue` (`core/queue.py`) for per-chat serialization — tasks for the same chat execute sequentially, while different chats run concurrently. Task state is persisted to SQLite via `TaskStore` (`core/task.py`), enabling crash recovery on daemon restart. On startup, `start()` loads all non-terminal tasks and resumes them from their current phase.
 

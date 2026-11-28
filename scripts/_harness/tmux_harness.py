@@ -550,6 +550,58 @@ async def inject_photo(payload: dict[str, Any]) -> dict[str, Any]:
     return {"update_id": uid, "message_id": mid, "file_id": stored["file_id"]}
 
 
+@app.post("/control/inject_album")
+async def inject_album(payload: dict[str, Any]) -> dict[str, Any]:
+    group = f"album{uid_now()}"
+    caption = payload.get("caption", "")
+    injected = []
+    for index, raw_path in enumerate(payload["paths"]):
+        data = Path(raw_path).expanduser().read_bytes()
+        stored = _register_inbound_file(data, "image/jpeg", ".jpg")
+        mid = _mid[0]
+        _mid[0] += 1
+        part_caption = caption if index == 0 else ""
+        msg_text[mid] = part_caption
+        message = _inbound_message(mid, part_caption)
+        message["media_group_id"] = group
+        message["photo"] = [
+            {
+                "file_id": stored["file_id"],
+                "file_unique_id": stored["file_unique_id"],
+                "width": 640,
+                "height": 480,
+                "file_size": len(data),
+            }
+        ]
+        injected.append(
+            {"update_id": _enqueue({"message": message}), "message_id": mid}
+        )
+    return {"media_group_id": group, "parts": injected}
+
+
+@app.post("/control/inject_voice")
+async def inject_voice(payload: dict[str, Any]) -> dict[str, Any]:
+    path = Path(payload["path"]).expanduser()
+    data = path.read_bytes()
+    kind = payload.get("kind", "voice")
+    mime_type = payload.get("mime_type", "audio/ogg")
+    stored = _register_inbound_file(data, mime_type, path.suffix or ".oga")
+    mid = _mid[0]
+    _mid[0] += 1
+    caption = payload.get("caption", "")
+    msg_text[mid] = caption
+    message = _inbound_message(mid, caption)
+    message[kind] = {
+        "file_id": stored["file_id"],
+        "file_unique_id": stored["file_unique_id"],
+        "duration": int(payload.get("duration", 3)),
+        "mime_type": mime_type,
+        "file_size": len(data),
+    }
+    uid = _enqueue({"message": message})
+    return {"update_id": uid, "message_id": mid, "file_id": stored["file_id"]}
+
+
 @app.post("/control/inject_document")
 async def inject_document(payload: dict[str, Any]) -> dict[str, Any]:
     path = Path(payload["path"]).expanduser()
@@ -758,13 +810,22 @@ async def run_engine() -> None:
     from leashd.app import build_engine
     from leashd.connectors.multi import MultiConnector
     from leashd.connectors.telegram import TelegramConnector
+    from leashd.connectors.transcribe import build_transcriber
     from leashd.connectors.web import WebConnector
 
     msg_store = build_message_store()
 
     config = build_config()
     tmux_sm = get_or_create_tmux_session_manager(config)
-    tg = TelegramConnector(TOKEN, api_base_url=f"http://127.0.0.1:{TG_PORT}")
+    tg = TelegramConnector(
+        TOKEN,
+        api_base_url=f"http://127.0.0.1:{TG_PORT}",
+        transcriber=build_transcriber(
+            config.transcribe_command,
+            config.transcribe_model,
+            config.transcribe_timeout_seconds,
+        ),
+    )
     web = WebConnector(config, message_store=msg_store, tmux_session_manager=tmux_sm)
     multi = MultiConnector([tg, web])
     web._on_connect = lambda cid: multi.register_route(cid, web)

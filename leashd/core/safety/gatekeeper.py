@@ -354,6 +354,7 @@ class ToolGatekeeper:
         session_mode: str | None = None,
         task_run_id: str | None = None,
         call_id: str | None = None,
+        policies: bool = True,
     ) -> PermissionAllow | PermissionDeny:
         normalized = normalize_tool_name(tool_name)
         call_id = call_id or uuid.uuid4().hex
@@ -396,7 +397,11 @@ class ToolGatekeeper:
             return await self._emit_and_allow(session_id, tool_name, tool_input)
 
         classification = self._policy_engine.classify_compound(tool_name, tool_input)
-        decision = self._policy_engine.evaluate(classification)
+        decision = (
+            self._policy_engine.evaluate(classification)
+            if policies
+            else PolicyDecision.REQUIRE_APPROVAL
+        )
 
         logger.info(
             "policy_evaluated",
@@ -406,6 +411,7 @@ class ToolGatekeeper:
             category=classification.category,
             decision=decision.value,
             risk_level=classification.risk_level,
+            policies=policies,
         )
 
         self._audit.log_tool_attempt(
@@ -450,6 +456,7 @@ class ToolGatekeeper:
         task_run_id: str | None = None,
         native_ask_rules: Collection[str] | None = None,
         call_id: str | None = None,
+        policies: bool = True,
     ) -> PermissionAllow | PermissionDeny | None:
         """Hybrid gate for tmux ``auto`` mode.
 
@@ -471,6 +478,9 @@ class ToolGatekeeper:
         the credential ``deny`` rule and the sandbox still block a dangerous
         write. ``default_action`` is intentionally NOT applied here — an
         unmatched tool is the mode's call, not a leashd ask.
+
+        ``policies=False`` (``full_auto``) skips the policy rules entirely: only
+        the sandbox gates, and every other call is Claude's classifier's to make.
         """
         normalized = normalize_tool_name(tool_name)
         call_id = call_id or uuid.uuid4().hex
@@ -500,7 +510,7 @@ class ToolGatekeeper:
                 session_id, tool_name, sandbox_reason, violation_type="sandbox"
             )
 
-        if not self._policy_engine:
+        if not self._policy_engine or not policies:
             self._audit.log_approval(
                 session_id,
                 tool_name,
