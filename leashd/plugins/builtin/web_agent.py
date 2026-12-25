@@ -9,12 +9,14 @@ from typing import TYPE_CHECKING
 import structlog
 from pydantic import BaseModel, ConfigDict
 
+from leashd.claude_in_chrome import BACKEND_CLAUDE_IN_CHROME, resolve_web_backend
 from leashd.core.events import COMMAND_WEB, CONFIG_RELOADED, Event
 from leashd.plugins.base import LeashdPlugin, PluginMeta
 from leashd.plugins.builtin.browser_tools import (
     AGENT_BROWSER_AUTO_APPROVE,
     ALL_BROWSER_TOOLS,
     BROWSER_TOOL_SETS,
+    CLAUDE_IN_CHROME_AUTO_APPROVE,
 )
 from leashd.plugins.builtin.web_checkpoint import (
     checkpoint_to_markdown,
@@ -268,6 +270,20 @@ def build_web_instruction(
             "engine produced a result when it was not Google. Reuse one "
             "labelled search tab across queries rather than opening a new tab "
             "per search."
+        )
+    elif browser_backend == BACKEND_CLAUDE_IN_CHROME:
+        browser_desc = (
+            "Browse with Claude in Chrome: the mcp__claude-in-chrome__* tools, "
+            "loaded with ToolSearch when they are deferred. They drive the "
+            "user's own Chrome, already signed in to their accounts. Call "
+            "mcp__claude-in-chrome__tabs_context_mcp first, then open your own "
+            "tab with mcp__claude-in-chrome__tabs_create_mcp. Work only in tabs "
+            "you opened, reuse them rather than opening one per page, keep at "
+            f"most {MAX_BROWSER_TABS} open and close them when you finish. "
+            "Bundle predictable steps in mcp__claude-in-chrome__browser_batch. "
+            "If those tools are missing or report that no browser is connected, "
+            "use the agent-browser CLI through Bash instead and say so; leashd "
+            "refuses agent-browser while Chrome is connected."
         )
     else:
         browser_desc = (
@@ -536,9 +552,10 @@ class WebAgentPlugin(LeashdPlugin):
     async def _on_web_command(self, event: Event) -> None:
         args = event.data.get("args", "")
         config = parse_web_args(args)
+        backend = resolve_web_backend(self._browser_backend, fresh=config.fresh)
         if config.recipe_name and config.recipe_name in BUILTIN_RECIPES:
             recipe = (
-                _build_linkedin_recipe(self._browser_backend)
+                _build_linkedin_recipe(backend)
                 if config.recipe_name == "linkedin_comment"
                 else BUILTIN_RECIPES[config.recipe_name]
             )
@@ -548,7 +565,7 @@ class WebAgentPlugin(LeashdPlugin):
         session = event.data["session"]
         session.mode = "auto"
         session.web_active = True
-        session.browser_backend = self._browser_backend
+        session.browser_backend = backend
         session.browser_fresh = config.fresh
         if not config.resume:
             session.agent_resume_token = None
@@ -570,7 +587,7 @@ class WebAgentPlugin(LeashdPlugin):
             config,
             recipe,
             playbook,
-            browser_backend=self._browser_backend,
+            browser_backend=backend,
             resume=config.resume,
         )
 
@@ -581,7 +598,10 @@ class WebAgentPlugin(LeashdPlugin):
         # AskUserQuestion, not at the tool level.
         for tool in ALL_BROWSER_TOOLS:
             gatekeeper.enable_tool_auto_approve(chat_id, tool)
-        for key in AGENT_BROWSER_AUTO_APPROVE:
+        browsing_keys = set(AGENT_BROWSER_AUTO_APPROVE)
+        if backend == BACKEND_CLAUDE_IN_CHROME:
+            browsing_keys |= CLAUDE_IN_CHROME_AUTO_APPROVE
+        for key in browsing_keys:
             gatekeeper.enable_tool_auto_approve(chat_id, key)
 
         gatekeeper.enable_tool_auto_approve(chat_id, "Write")

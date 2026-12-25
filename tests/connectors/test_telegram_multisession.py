@@ -1,10 +1,13 @@
 """Telegram connector — multiplexing one chat stream over several conversations."""
 
+import asyncio
 import itertools
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from telegram import Message
 
+from leashd.connectors.base import InlineButton
 from leashd.connectors.telegram import TelegramConnector
 
 
@@ -45,6 +48,13 @@ def _sent_chat_ids(connector):
 def _sent_texts(connector):
     return [
         call.kwargs["text"] for call in connector._app.bot.send_message.call_args_list
+    ]
+
+
+def _deleted_ids(connector):
+    return [
+        call.kwargs["message_id"]
+        for call in connector._app.bot.delete_message.call_args_list
     ]
 
 
@@ -397,6 +407,281 @@ class TestLeavingTakesAPromptBackDown:
 
         assert connector._app.bot.delete_message.await_count == 0
         assert connector._deferred == {}
+
+
+class TestSwitchLandsMidSend:
+    """Telegram calls take seconds, so a switch can land inside one."""
+
+    async def test_a_prompt_still_being_sent_is_taken_back_down(self, connector):
+        real_send = connector._app.bot.send_message.side_effect
+
+        async def switch_during_send(**kwargs):
+            connector._app.bot.send_message.side_effect = real_send
+            await connector.activate_chat_session("284184690:s2")
+            return await real_send(**kwargs)
+
+        connector._app.bot.send_message.side_effect = switch_during_send
+
+        await connector.request_approval(
+            "284184690", "approval-1", "Run: rm build/", tool_name="Bash"
+        )
+
+        deleted = [
+            call.kwargs["message_id"]
+            for call in connector._app.bot.delete_message.call_args_list
+        ]
+        assert deleted == [1000]
+        assert "284184690" not in connector._onscreen
+        assert [p.prompt_id for p in connector._deferred["284184690"]] == ["approval-1"]
+
+    async def test_held_prompts_stop_rendering_once_the_chat_has_left(self, connector):
+        for name in ("first", "second"):
+            await connector.request_approval(
+                "284184690:s2", name, f"Run: {name}", tool_name="Bash"
+            )
+        await connector.activate_chat_session("284184690:s2")
+        real_send = connector._app.bot.send_message.side_effect
+
+        async def switch_during_send(**kwargs):
+            connector._app.bot.send_message.side_effect = real_send
+            await connector.activate_chat_session("284184690")
+            return await real_send(**kwargs)
+
+        connector._app.bot.send_message.side_effect = switch_during_send
+        await connector.flush_chat_session_prompts("284184690:s2")
+
+        assert not any("Run: second" in text for text in _sent_texts(connector)[1:-1])
+        assert [p.prompt_id for p in connector._deferred["284184690:s2"]] == [
+            "first",
+            "second",
+        ]
+
+    async def test_a_tool_line_waiting_its_turn_is_not_sent_after_leaving(
+        self, connector
+    ):
+        async with connector._activity_lock("284184690"):
+            waiting = asyncio.create_task(
+                connector.send_activity("284184690", "Bash", "pytest")
+            )
+            await asyncio.sleep(0)
+            connector._router.activate("284184690:s2")
+
+        assert await waiting is None
+        connector._app.bot.send_message.assert_not_awaited()
+
+    @staticmethod
+    def _switch_during_send(connector, *, nth):
+        real_send = connector._app.bot.send_message.side_effect
+        calls = itertools.count(1)
+
+        async def send(**kwargs):
+            if next(calls) == nth:
+                await connector.activate_chat_session("284184690:s2")
+            return await real_send(**kwargs)
+
+        connector._app.bot.send_message.side_effect = send
+
+    async def test_a_reply_overtaken_by_a_switch_becomes_a_notice(self, connector):
+        self._switch_during_send(connector, nth=1)
+
+        await connector.send_message("284184690", "the answer from slot one")
+
+        assert _deleted_ids(connector) == [1000]
+        assert "#1 replied" in _sent_texts(connector)[-1]
+
+    async def test_a_long_reply_is_withdrawn_whole_when_a_later_part_is_overtaken(
+        self, connector
+    ):
+        self._switch_during_send(connector, nth=2)
+
+        await connector.send_message("284184690", "word " * 3000)
+
+        assert _deleted_ids(connector) == [1000, 1001]
+        assert len(_sent_texts(connector)) == 3
+        assert "#1 replied" in _sent_texts(connector)[-1]
+
+    async def test_a_status_message_overtaken_by_a_switch_is_taken_back_down(
+        self, connector
+    ):
+        self._switch_during_send(connector, nth=1)
+
+        assert await connector.send_message_with_id("284184690", "working") is None
+
+        assert _deleted_ids(connector) == [1000]
+
+
+class TestLeavingClearsTheToolLine:
+    async def test_a_finished_turns_tool_line_does_not_stay_behind(self, connector):
+        await connector.send_activity("284184690", "Bash", "pytest")
+
+        await connector.activate_chat_session("284184690:s2")
+
+        deleted = [
+            call.kwargs["message_id"]
+            for call in connector._app.bot.delete_message.call_args_list
+        ]
+        assert deleted == [1000]
+
+
+class TestMenusBelongToTheirConversation:
+    """A menu's buttons name no conversation, so they expire with its screen."""
+
+    @pytest.fixture
+    def commands(self, connector):
+        handler = AsyncMock(return_value="done")
+        connector.set_command_handler(handler)
+        return handler
+
+    async def _post(self, connector, chat_id, data):
+        await connector.send_message(
+            chat_id, "Pick", buttons=[[InlineButton(text="x", callback_data=data)]]
+        )
+
+    async def _tap(self, connector, data, message_id=1000):
+        update = MagicMock()
+        query = update.callback_query
+        query.data = data
+        query.answer = AsyncMock()
+        query.edit_message_text = AsyncMock()
+        query.from_user = MagicMock(id=42)
+        query.message = MagicMock(
+            spec=Message, chat_id=284184690, message_id=message_id
+        )
+        await connector._on_callback_query(update, MagicMock())
+        return query
+
+    MENUS = ("dir:api", "ws:api", "/screen esc", "sess:kk:2")
+
+    @pytest.mark.parametrize("data", MENUS)
+    async def test_a_menu_works_while_its_conversation_shows(
+        self, connector, commands, data
+    ):
+        await self._post(connector, "284184690", data)
+
+        await self._tap(connector, data)
+
+        commands.assert_awaited_once()
+
+    @pytest.mark.parametrize("data", MENUS)
+    async def test_a_menu_left_behind_is_refused(self, connector, commands, data):
+        await self._post(connector, "284184690", data)
+        await connector.activate_chat_session("284184690:s2")
+
+        query = await self._tap(connector, data)
+
+        commands.assert_not_awaited()
+        assert "expired" in query.answer.await_args.args[0]
+
+    async def test_a_git_menu_left_behind_is_refused(self, connector):
+        git = AsyncMock()
+        connector.set_git_handler(git)
+        await self._post(connector, "284184690", "git:push_confirm")
+        await connector.activate_chat_session("284184690:s2")
+
+        await self._tap(connector, "git:push_confirm")
+
+        git.assert_not_awaited()
+
+    async def test_leaving_takes_the_buttons_off(self, connector):
+        await self._post(connector, "284184690", "dir:api")
+
+        await connector.activate_chat_session("284184690:s2")
+        await asyncio.gather(*connector._cleanup_tasks)
+
+        connector._app.bot.edit_message_reply_markup.assert_awaited_once_with(
+            chat_id=284184690, message_id=1000
+        )
+
+    async def test_a_reused_slot_does_not_inherit_the_menu(self, connector, commands):
+        await connector.activate_chat_session("284184690:s2")
+        await self._post(connector, "284184690:s2", "dir:api")
+        await connector.activate_chat_session("284184690")
+        await connector.activate_chat_session("284184690:s2")
+
+        await self._tap(connector, "dir:api")
+
+        commands.assert_not_awaited()
+
+    async def test_a_menu_from_before_a_restart_is_refused(self, connector, commands):
+        await self._tap(connector, "dir:api", message_id=77)
+
+        commands.assert_not_awaited()
+
+    async def test_a_switch_during_the_tap_still_refuses(self, connector, commands):
+        await self._post(connector, "284184690", "dir:api")
+        update = MagicMock()
+        query = update.callback_query
+        query.data = "dir:api"
+        query.message = MagicMock(spec=Message, chat_id=284184690, message_id=1000)
+
+        async def switch(*_args, **_kwargs):
+            await connector.activate_chat_session("284184690:s2")
+
+        query.answer = AsyncMock(side_effect=switch)
+
+        await connector._on_callback_query(update, MagicMock())
+
+        commands.assert_not_awaited()
+
+    async def test_a_menu_whose_send_straddles_a_switch_is_stripped(
+        self, connector, commands
+    ):
+        real_send = connector._app.bot.send_message.side_effect
+
+        async def switch_during_send(**kwargs):
+            connector._app.bot.send_message.side_effect = real_send
+            await connector.activate_chat_session("284184690:s2")
+            return await real_send(**kwargs)
+
+        connector._app.bot.send_message.side_effect = switch_during_send
+        await self._post(connector, "284184690", "dir:api")
+        await asyncio.gather(*connector._cleanup_tasks)
+
+        connector._app.bot.edit_message_reply_markup.assert_awaited_once()
+
+    async def test_the_session_roster_outlives_a_switch(self, connector, commands):
+        await self._post(connector, "284184690", "sess:sw:2")
+        await connector.activate_chat_session("284184690:s3")
+
+        await self._tap(connector, "sess:sw:2")
+
+        commands.assert_awaited_once()
+
+
+class TestFilePreview:
+    async def test_the_preview_is_withheld_once_the_chat_has_left(
+        self, connector, tmp_path
+    ):
+        notes = tmp_path / "notes.md"
+        notes.write_text("# Notes")
+        real_document = connector._app.bot.send_document
+
+        async def switch_during_upload(**_kwargs):
+            connector._router.activate("284184690:s2")
+            return MagicMock(message_id=77)
+
+        real_document.side_effect = switch_during_upload
+
+        assert await connector.send_file("284184690", str(notes)) is False
+
+        connector._app.bot.send_message.assert_not_awaited()
+        assert _deleted_ids(connector) == [77]
+
+    async def test_a_photo_the_chat_left_behind_is_taken_back_down(
+        self, connector, tmp_path
+    ):
+        shot = tmp_path / "shot.png"
+        shot.write_bytes(b"png")
+
+        async def switch_during_upload(**_kwargs):
+            connector._router.activate("284184690:s2")
+            return MagicMock(message_id=78)
+
+        connector._app.bot.send_photo.side_effect = switch_during_upload
+
+        assert await connector.send_file("284184690", str(shot)) is False
+
+        assert _deleted_ids(connector) == [78]
 
 
 class TestPromptOwnership:

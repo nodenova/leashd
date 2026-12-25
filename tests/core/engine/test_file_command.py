@@ -9,6 +9,7 @@ import pytest
 from leashd.agents.base import AgentResponse, BaseAgent
 from leashd.core.engine import Engine
 from leashd.core.session import SessionManager
+from tests.conftest import MockConnector
 
 
 class MarkerAgent(BaseAgent):
@@ -382,3 +383,128 @@ class TestDeliveryAudit:
         ]
         assert entries[0]["trigger"] == "marker"
         assert entries[0]["delivered"] is True
+
+
+class TestFilesOfABackgroundConversation:
+    """An upload names no conversation, so it waits until its own is on screen."""
+
+    @pytest.fixture
+    def connector(self):
+        return MockConnector(chat_sessions=True)
+
+    @pytest.fixture
+    def engine(self, config, connector, policy_engine, audit_logger):
+        return Engine(
+            connector=connector,
+            agent=MarkerAgent("Done. [[leashd:file report.txt]]"),
+            config=config,
+            session_manager=SessionManager(),
+            policy_engine=policy_engine,
+            audit=audit_logger,
+        )
+
+    @pytest.fixture
+    def report(self, tmp_path):
+        path = tmp_path / "report.txt"
+        path.write_text("all good")
+        return path
+
+    async def _finish_second_off_screen(self, engine):
+        await engine.handle_command("u1", "session", "new", "chat1")
+        await engine.handle_command("u1", "session", "1", "chat1:s2")
+        await engine.handle_message("u1", "send it", "chat1:s2")
+
+    async def test_nothing_is_uploaded_under_the_conversation_on_screen(
+        self, engine, connector, report, audit_logger
+    ):
+        await self._finish_second_off_screen(engine)
+
+        assert connector.sent_files == []
+        assert not audit_logger._path.exists()
+
+    async def test_the_files_arrive_once_their_conversation_is_opened(
+        self, engine, connector, report
+    ):
+        await self._finish_second_off_screen(engine)
+
+        await engine.handle_command("u1", "session", "2", "chat1")
+        await engine.handle_command("u1", "session", "1", "chat1:s2")
+        await engine.handle_command("u1", "session", "2", "chat1")
+
+        assert [(f["chat_id"], f["file_path"]) for f in connector.sent_files] == [
+            ("chat1:s2", str(report.resolve()))
+        ]
+
+    async def test_an_upload_overtaken_by_a_switch_waits_for_the_way_back(
+        self, engine, connector, report
+    ):
+        await engine.handle_command("u1", "session", "new", "chat1")
+        real_send_file = connector.send_file
+
+        async def switch_during_upload(chat_id, file_path, *, caption=""):
+            connector.send_file = real_send_file
+            await engine.handle_command("u1", "session", "1", "chat1:s2")
+            return False
+
+        connector.send_file = switch_during_upload
+        await engine.handle_message("u1", "send it", "chat1:s2")
+        assert connector.sent_files == []
+
+        await engine.handle_command("u1", "session", "2", "chat1")
+
+        assert [f["file_path"] for f in connector.sent_files] == [str(report.resolve())]
+        texts = [m.get("text", "") for m in connector.sent_messages]
+        assert not any("upload failed" in text for text in texts)
+
+    async def test_opening_another_conversation_does_not_release_them(
+        self, engine, connector, report
+    ):
+        await self._finish_second_off_screen(engine)
+
+        await engine.handle_command("u1", "session", "new", "chat1")
+
+        assert connector.sent_files == []
+
+    async def test_a_name_with_glob_characters_survives_the_wait(
+        self, config, connector, policy_engine, audit_logger, tmp_path
+    ):
+        path = tmp_path / "shot[1].png"
+        path.write_bytes(b"png")
+        engine = Engine(
+            connector=connector,
+            agent=MarkerAgent("Done. [[leashd:file shot*.png]]"),
+            config=config,
+            session_manager=SessionManager(),
+            policy_engine=policy_engine,
+            audit=audit_logger,
+        )
+        await self._finish_second_off_screen(engine)
+
+        await engine.handle_command("u1", "session", "2", "chat1")
+
+        assert [f["file_path"] for f in connector.sent_files] == [str(path.resolve())]
+
+    async def test_a_file_swapped_while_held_is_gated_again(
+        self, engine, connector, report, tmp_path
+    ):
+        await self._finish_second_off_screen(engine)
+        secret = tmp_path / ".env"
+        secret.write_text("KEY=1")
+        report.unlink()
+        report.symlink_to(secret)
+
+        await engine.handle_command("u1", "session", "2", "chat1")
+
+        assert connector.sent_files == []
+        assert any("credential" in m["text"] for m in connector.sent_messages)
+
+    async def test_a_reused_slot_never_gets_its_predecessors_files(
+        self, engine, connector, report
+    ):
+        await self._finish_second_off_screen(engine)
+        await engine.handle_command("u1", "session", "kill 2", "chat1")
+
+        await engine.handle_command("u1", "session", "new", "chat1")
+
+        assert connector.activated_chat_sessions[-1] == "chat1:s2"
+        assert connector.sent_files == []

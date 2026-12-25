@@ -68,6 +68,11 @@ rules:
     action: require_approval
     description: "Browser access (strict mode)"
 
+  - name: claude-in-chrome-all
+    tools: ["claude-in-chrome:readonly", "claude-in-chrome:mutation", "claude-in-chrome:privileged"]
+    action: require_approval
+    description: "Claude in Chrome access (strict mode)"
+
   - name: agent-browser-all
     tool: Bash
     command_patterns: ["^agent-browser\\b"]

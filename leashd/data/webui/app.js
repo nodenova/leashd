@@ -145,7 +145,7 @@ const SLASH_COMMANDS = [
   { command: "/git", description: "Git operations" },
   { command: "/cancel", description: "Cancel current task" },
   { command: "/stop", description: "Stop all work" },
-  { command: "/resume", description: "Reattach the previous conversation" },
+  { command: "/resume", description: "Pick an earlier conversation to continue" },
   { command: "/tasks", description: "List active tasks" },
   { command: "/status", description: "Session status" },
   { command: "/clear", description: "Clear session" },
@@ -3145,6 +3145,7 @@ const SettingsManager = {
         <div><div class="setting-label">Backend</div></div>
         <select class="select-control" data-setting="browser.backend">
           <option value="agent-browser" ${backend === 'agent-browser' ? 'selected' : ''}>Agent Browser (default)</option>
+          <option value="auto" ${backend === 'auto' ? 'selected' : ''}>Auto (Claude in Chrome, else Agent Browser)</option>
           <option value="playwright" ${backend === 'playwright' ? 'selected' : ''}>Playwright</option>
         </select>
       </div>

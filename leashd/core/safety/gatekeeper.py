@@ -191,20 +191,43 @@ SSH_TRUST_FULL = "full"
 AGENT_BROWSER_BROWSING_SCOPE = "agent-browser browsing"
 
 
+CLAUDE_IN_CHROME_BROWSING_SCOPE = "Claude in Chrome browsing"
+
+CLAUDE_IN_CHROME_PREFERRED_MESSAGE = (
+    "Claude in Chrome is connected, so agent-browser is off for this session. "
+    "Do the same step with the mcp__claude-in-chrome__* tools (load them with "
+    "ToolSearch if they are deferred), in a new tab"
+)
+
+
 def _agent_browser_browsing_keys() -> frozenset[str]:
     from leashd.plugins.builtin.browser_tools import AGENT_BROWSER_AUTO_APPROVE
 
     return AGENT_BROWSER_AUTO_APPROVE
 
 
+def _claude_in_chrome_browsing_keys() -> frozenset[str]:
+    from leashd.plugins.builtin.browser_tools import CLAUDE_IN_CHROME_AUTO_APPROVE
+
+    return CLAUDE_IN_CHROME_AUTO_APPROVE
+
+
+def _browsing_scopes() -> dict[str, frozenset[str]]:
+    return {
+        AGENT_BROWSER_BROWSING_SCOPE: _agent_browser_browsing_keys(),
+        CLAUDE_IN_CHROME_BROWSING_SCOPE: _claude_in_chrome_browsing_keys(),
+    }
+
+
 def approve_all_grant(approval_key: str) -> frozenset[str]:
-    browsing = _agent_browser_browsing_keys()
-    return browsing if approval_key in browsing else frozenset({approval_key})
+    group = approve_all_group(approval_key)
+    return _browsing_scopes()[group] if group else frozenset({approval_key})
 
 
 def approve_all_group(approval_key: str) -> str:
-    if approval_key in _agent_browser_browsing_keys():
-        return AGENT_BROWSER_BROWSING_SCOPE
+    for scope, keys in _browsing_scopes().items():
+        if approval_key in keys:
+            return scope
     return ""
 
 
@@ -236,6 +259,7 @@ class ToolGatekeeper:
         approval_timeout: int | None = None,
         path_tools: frozenset[str] | None = None,
         browser_auto_approve: bool = False,
+        claude_in_chrome: bool = False,
         trusted_ssh_hosts: Mapping[str, str] | None = None,
     ) -> None:
         self._sandbox = sandbox
@@ -248,19 +272,39 @@ class ToolGatekeeper:
         self._auto_approved_chats: set[str] = set()
         self._auto_approved_tools: dict[str, set[str]] = {}
         self._human_grants: dict[str, set[str]] = {}
-        self._browsing_grants: frozenset[str] = (
-            _agent_browser_browsing_keys() if browser_auto_approve else frozenset()
-        )
+        self._browser_auto_approve = False
+        self._claude_in_chrome = False
+        self._browsing_grants: frozenset[str] = frozenset()
         self._ssh_grants: frozenset[str] = frozenset()
-        self._standing_grants: frozenset[str] = self._browsing_grants
+        self._standing_grants: frozenset[str] = frozenset()
+        self.set_browser_auto_approve(browser_auto_approve)
+        self.set_claude_in_chrome(claude_in_chrome)
         self.set_trusted_ssh_hosts(trusted_ssh_hosts or {})
 
     def set_browser_auto_approve(self, enabled: bool) -> None:
-        grants = _agent_browser_browsing_keys() if enabled else frozenset()
-        if grants != self._browsing_grants:
-            self._browsing_grants = grants
-            self._standing_grants = grants | self._ssh_grants
+        self._browser_auto_approve = enabled
+        if self._refresh_browsing_grants():
             logger.info("browser_auto_approve_set", enabled=enabled)
+
+    def set_claude_in_chrome(self, enabled: bool) -> None:
+        """Govern Claude in Chrome calls, for the ``auto`` browser backend."""
+        self._claude_in_chrome = enabled
+        if self._policy_engine is not None:
+            self._policy_engine.set_claude_in_chrome(enabled)
+        if self._refresh_browsing_grants():
+            logger.info("claude_in_chrome_set", enabled=enabled)
+
+    def _refresh_browsing_grants(self) -> bool:
+        grants: frozenset[str] = frozenset()
+        if self._browser_auto_approve:
+            grants = _agent_browser_browsing_keys()
+            if self._claude_in_chrome:
+                grants |= _claude_in_chrome_browsing_keys()
+        if grants == self._browsing_grants:
+            return False
+        self._browsing_grants = grants
+        self._standing_grants = grants | self._ssh_grants
+        return True
 
     def set_trusted_ssh_hosts(self, hosts: Mapping[str, str]) -> None:
         """Apply the user's trusted SSH hosts, set with ``leashd ssh trust``.
@@ -313,11 +357,13 @@ class ToolGatekeeper:
 
     @staticmethod
     def describe_grants(keys: Collection[str]) -> list[str]:
-        browsing = _agent_browser_browsing_keys()
         granted = set(keys)
-        if not browsing <= granted:
-            return sorted(granted)
-        return [AGENT_BROWSER_BROWSING_SCOPE, *sorted(granted - browsing)]
+        scopes: list[str] = []
+        for scope, browsing in _browsing_scopes().items():
+            if browsing <= granted:
+                scopes.append(scope)
+                granted -= browsing
+        return [*scopes, *sorted(granted)]
 
     def disable_auto_approve(self, chat_id: str) -> None:
         self._auto_approved_chats.discard(chat_id)
@@ -355,6 +401,7 @@ class ToolGatekeeper:
         task_run_id: str | None = None,
         call_id: str | None = None,
         policies: bool = True,
+        claude_in_chrome: bool = False,
     ) -> PermissionAllow | PermissionDeny:
         normalized = normalize_tool_name(tool_name)
         call_id = call_id or uuid.uuid4().hex
@@ -382,6 +429,15 @@ class ToolGatekeeper:
             )
             return await self._emit_and_deny(
                 session_id, tool_name, sandbox_reason, violation_type="sandbox"
+            )
+
+        if claude_in_chrome and self._supersedes_agent_browser(tool_name, tool_input):
+            return await self._redirect_to_claude_in_chrome(
+                session_id,
+                tool_name,
+                tool_input,
+                session_mode=session_mode,
+                call_id=call_id,
             )
 
         if not self._policy_engine:
@@ -457,6 +513,7 @@ class ToolGatekeeper:
         native_ask_rules: Collection[str] | None = None,
         call_id: str | None = None,
         policies: bool = True,
+        claude_in_chrome: bool = False,
     ) -> PermissionAllow | PermissionDeny | None:
         """Hybrid gate for tmux ``auto`` mode.
 
@@ -468,6 +525,8 @@ class ToolGatekeeper:
           * explicit ``deny`` rule                     → ``PermissionDeny``
           * explicit ``require_approval`` rule         → human/AI approval pipeline
           * explicit ``allow`` rule OR unmatched tool  → ``None`` (defer to mode)
+          * ``allow`` for a Claude in Chrome call      → ``PermissionAllow``,
+            because deferring lets claude raise a dialog leashd cannot answer
 
         Returning ``None`` tells the caller to answer the PreToolUse hook with
         ``defer`` so Claude's permission mode runs (or asks for) the action
@@ -510,6 +569,15 @@ class ToolGatekeeper:
                 session_id, tool_name, sandbox_reason, violation_type="sandbox"
             )
 
+        if claude_in_chrome and self._supersedes_agent_browser(tool_name, tool_input):
+            return await self._redirect_to_claude_in_chrome(
+                session_id,
+                tool_name,
+                tool_input,
+                session_mode=session_mode,
+                call_id=call_id,
+            )
+
         if not self._policy_engine or not policies:
             self._audit.log_approval(
                 session_id,
@@ -548,6 +616,13 @@ class ToolGatekeeper:
             session_mode=session_mode,
             call_id=call_id,
         )
+
+        if (
+            decision == PolicyDecision.ALLOW
+            and classification.matched_rule is not None
+            and self._governs_claude_in_chrome(tool_name)
+        ):
+            return await self._emit_and_allow(session_id, tool_name, tool_input)
 
         if not gated:
             self._audit.log_approval(
@@ -598,6 +673,52 @@ class ToolGatekeeper:
             classification,
             task_run_id=task_run_id,
             call_id=call_id,
+        )
+
+    def _governs_claude_in_chrome(self, tool_name: str) -> bool:
+        from leashd.plugins.builtin.browser_tools import CLAUDE_IN_CHROME_PREFIX
+
+        return self._claude_in_chrome and tool_name.startswith(CLAUDE_IN_CHROME_PREFIX)
+
+    @staticmethod
+    def _supersedes_agent_browser(tool_name: str, tool_input: dict[str, Any]) -> bool:
+        """Whether this call should have gone to the connected Claude in Chrome.
+
+        Asked per call, so agent-browser is available again as soon as Chrome
+        goes away.
+        """
+        if normalize_tool_name(tool_name) != "Bash":
+            return False
+        from leashd.claude_in_chrome import claude_in_chrome_connected
+        from leashd.plugins.builtin.browser_tools import drives_agent_browser
+
+        command = str(tool_input.get("command", ""))
+        return drives_agent_browser(command) and claude_in_chrome_connected()
+
+    async def _redirect_to_claude_in_chrome(
+        self,
+        session_id: str,
+        tool_name: str,
+        tool_input: dict[str, Any],
+        *,
+        session_mode: str | None,
+        call_id: str,
+    ) -> PermissionDeny:
+        logger.info("agent_browser_redirected", session_id=session_id)
+        self._audit.log_tool_attempt(
+            session_id,
+            tool_name,
+            tool_input,
+            None,
+            PolicyDecision.DENY,
+            session_mode=session_mode,
+            call_id=call_id,
+        )
+        return await self._emit_and_deny(
+            session_id,
+            tool_name,
+            "claude_in_chrome_preferred",
+            message=CLAUDE_IN_CHROME_PREFERRED_MESSAGE,
         )
 
     def _check_sandbox(
@@ -678,6 +799,12 @@ class ToolGatekeeper:
     def _approval_keys(
         self, tool_name: str, tool_input: dict[str, Any], classification: Any
     ) -> list[str]:
+        from leashd.plugins.builtin.browser_tools import (
+            claude_in_chrome_approval_keys,
+        )
+
+        if self._governs_claude_in_chrome(tool_name):
+            return claude_in_chrome_approval_keys(tool_name, tool_input)
         whole = _approval_key(
             tool_name,
             tool_input,

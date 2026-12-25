@@ -43,6 +43,7 @@ from leashd.agents.runtimes.tmux_session import (
     get_or_create_tmux_session_manager,
     screen_choices_id,
 )
+from leashd.claude_in_chrome import prefers_claude_in_chrome
 from leashd.exceptions import AgentError
 
 if TYPE_CHECKING:
@@ -613,6 +614,9 @@ class TmuxAgent(BaseAgent):
             cs.task_run_id = session.task_run_id
             cs.plan_origin = session.plan_origin
             cs.native_auto_allowed = session.native_auto_allowed
+            cs.prefers_claude_in_chrome = prefers_claude_in_chrome(
+                self._config, session
+            )
             # --append-system-prompt can't change on a running claude; if the
             # effective system prompt changed (mode switch / workflow like
             # /test), deliver the new instruction in-band on this turn.
@@ -1430,6 +1434,16 @@ class TmuxAgent(BaseAgent):
         """
         for cs in self._tsm.sessions_for_chat(chat_id):
             await self.cancel(cs.session_id)
+
+    def conversations_in_use(self, chat_id: str) -> frozenset[str]:
+        """Claude conversations live in another chat's pane, which a
+        ``/resume`` here must not reopen in a second claude."""
+        own = {cs.session_id for cs in self._tsm.sessions_for_chat(chat_id)}
+        return frozenset(
+            cs.claude_uuid
+            for cs in self._tsm.active_sessions()
+            if cs.claude_uuid and cs.session_id not in own and not cs.pane_is_dead()
+        )
 
     async def adopt_panes(self) -> list[TmuxClaudeSession]:
         """Re-adopt the panes a previous daemon left running on the socket."""

@@ -206,6 +206,9 @@ class MultiConnector(BaseConnector):
     def chat_session_visible(self, chat_id: str) -> bool:
         return self._get_connector(chat_id).chat_session_visible(chat_id)
 
+    def foreground_chat_session(self, chat_id: str) -> str:
+        return self._get_connector(chat_id).foreground_chat_session(chat_id)
+
     def discard_prompt(self, prompt_id: str) -> None:
         for c in self._connectors:
             c.discard_prompt(prompt_id)

@@ -197,9 +197,22 @@ _TOOL_HINT_MAP: dict[str, str] = {
 }
 
 
+_CLAUDE_IN_CHROME_HINT_MAP: dict[str, str] = {
+    "browser_snapshot": "mcp__claude-in-chrome__read_page",
+    "browser_click": "mcp__claude-in-chrome__computer (action: left_click)",
+    "browser_type": "mcp__claude-in-chrome__computer (action: type)",
+    "browser_evaluate": "mcp__claude-in-chrome__javascript_tool",
+    "browser_navigate": "mcp__claude-in-chrome__navigate",
+    "browser_take_screenshot": ("mcp__claude-in-chrome__computer (action: screenshot)"),
+    "browser_press_key": "mcp__claude-in-chrome__computer (action: key)",
+}
+
+
 def _translate_tool_hint(hint: str, browser_backend: str) -> str:
     if browser_backend == "agent-browser":
         return _TOOL_HINT_MAP.get(hint, hint)
+    if browser_backend == "claude-in-chrome":
+        return _CLAUDE_IN_CHROME_HINT_MAP.get(hint, hint)
     return hint
 
 

@@ -134,6 +134,16 @@ rules:
     action: allow
     description: "Browser tools (permissive mode)"
 
+  - name: claude-in-chrome-privileged
+    tools: ["claude-in-chrome:privileged"]
+    action: require_approval
+    description: "Privileged Claude in Chrome operation (JavaScript, network log, file upload, browser choice, non-web URL)"
+
+  - name: claude-in-chrome-browsing
+    tools: ["claude-in-chrome:readonly", "claude-in-chrome:mutation"]
+    action: allow
+    description: "Claude in Chrome browsing (permissive mode)"
+
   - name: agent-browser-help
     tool: Bash
     command_patterns:

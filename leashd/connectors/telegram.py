@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import re
 import time
 from collections.abc import Awaitable, Callable, Coroutine
@@ -101,6 +102,17 @@ _WS_PREFIX = "ws:"
 _INTERRUPT_PREFIX = "interrupt:"
 _SESSION_PREFIX = "sess:"
 _SCREEN_PREFIX = "/screen"
+_RESUME_PREFIX = "/resume "
+_MENU_PREFIXES = (
+    _GIT_PREFIX,
+    _DIR_PREFIX,
+    _WS_PREFIX,
+    _SCREEN_PREFIX,
+    _RESUME_PREFIX,
+    f"{_SESSION_PREFIX}kk:",
+)
+_MENU_MEMORY = 64
+_STALE_MENU_TOAST = "These buttons have expired. Send the command again."
 _BACKGROUND_PREVIEW_CHARS = 280
 _DEFERRED_SUMMARY_CHARS = 120
 _DELETED_ID_MEMORY = 256
@@ -449,6 +461,7 @@ class TelegramConnector(BaseConnector):
         self._deferred_notices: dict[str, str] = {}
         self._deleted_messages: list[tuple[str, str]] = []
         self._albums: dict[str, _PendingAlbum] = {}
+        self._menus: dict[str, list[str]] = {}
 
     def _target(self, chat_id: str) -> int:
         """The real Telegram chat behind a (possibly slotted) conversation id."""
@@ -508,13 +521,27 @@ class TelegramConnector(BaseConnector):
         await self._refresh_deferred_notice(chat_id)
 
     async def _present(self, prompt: _Prompt, chat_id: str) -> Any:
-        """Render a prompt into the chat, recording the messages it opened."""
+        """Render a prompt into the chat, recording the messages it opened.
+
+        A switch can land while the prompt is being sent. It is not tracked as
+        on screen yet, so leaving could not withdraw it, and it is taken back
+        down here instead of staying answerable under another conversation.
+        """
+        if not self._foreground(chat_id):
+            await self._hold(prompt, chat_id, front=False)
+            return None
         sent: list[str] = []
         token = _sent_message_ids.set(sent)
         try:
             result = await prompt.render()
         finally:
             _sent_message_ids.reset(token)
+        if not self._foreground(chat_id):
+            for message_id in sent:
+                await self._try_delete_message(chat_id, message_id)
+            prompt.reissued = True
+            await self._hold(prompt, chat_id, front=False)
+            return None
         prompt.message_ids = sent
         tracked = [
             p
@@ -669,11 +696,17 @@ class TelegramConnector(BaseConnector):
     def chat_session_visible(self, chat_id: str) -> bool:
         return self._foreground(chat_id)
 
+    def foreground_chat_session(self, chat_id: str) -> str:
+        return self._router.foreground(chat_id)
+
     async def activate_chat_session(self, chat_id: str) -> None:
         leaving = self._router.foreground(chat_id)
         self._router.activate(chat_id)
         if leaving != chat_id:
+            for message_id in self._menus.pop(leaving, []):
+                self._schedule(self._strip_buttons(leaving, message_id))
             await self._withdraw_onscreen(leaving)
+            await self.clear_activity(leaving)
 
     async def flush_chat_session_prompts(self, chat_id: str) -> None:
         await self._flush_deferred(chat_id)
@@ -786,11 +819,12 @@ class TelegramConnector(BaseConnector):
         chunks = render_chunks(text, _MAX_MESSAGE_LENGTH)
         markup = _to_telegram_markup(buttons) if buttons else None
         bot = self._app.bot
+        sent_ids: list[str] = []
         try:
             for i, chunk in enumerate(chunks):
                 is_last = i == len(chunks) - 1
                 rm = markup if is_last else None
-                await _send_rendered(
+                sent = await _send_rendered(
                     lambda body, mode, _rm=rm: bot.send_message(  # type: ignore[misc]
                         chat_id=self._target(chat_id),
                         text=body,
@@ -800,6 +834,15 @@ class TelegramConnector(BaseConnector):
                     chunk,
                     operation="send_message",
                 )
+                if buttons:
+                    if is_last:
+                        self._track_menu(chat_id, str(sent.message_id), buttons)
+                    continue
+                sent_ids.append(str(sent.message_id))
+                if not self._foreground(chat_id):
+                    await self._withdraw_straddling(chat_id, sent_ids)
+                    await self._send_background_notice(chat_id, text)
+                    return
             logger.info(
                 "telegram_message_sent",
                 chat_id=chat_id,
@@ -808,6 +851,65 @@ class TelegramConnector(BaseConnector):
             )
         except Exception:
             logger.exception("telegram_send_message_failed", chat_id=chat_id)
+
+    async def _withdraw_straddling(self, chat_id: str, message_ids: list[str]) -> None:
+        """Take down what a switch overtook while it was still being sent.
+
+        A Telegram call takes seconds on a slow network, so a message cleared
+        to go out under its own conversation can land under the next one.
+        """
+        logger.info(
+            "telegram_straddling_send_withdrawn",
+            chat_id=chat_id,
+            message_count=len(message_ids),
+        )
+        for message_id in message_ids:
+            await self._try_delete_message(chat_id, message_id)
+
+    def _track_menu(
+        self, chat_id: str, message_id: str, buttons: list[list[InlineButton]]
+    ) -> None:
+        """Remember a menu whose taps act on the conversation that posted it.
+
+        The buttons carry no conversation of their own, so a tap would act on
+        whichever one is on screen: a directory picked from an old menu reset
+        the wrong conversation. A menu is therefore live only until the chat
+        moves off its conversation.
+        """
+        if not any(
+            (button.callback_data or "").startswith(_MENU_PREFIXES)
+            for row in buttons
+            for button in row
+        ):
+            return
+        if not self._foreground(chat_id):
+            self._schedule(self._strip_buttons(chat_id, message_id))
+            return
+        menus = self._menus.setdefault(chat_id, [])
+        menus.append(message_id)
+        del menus[:-_MENU_MEMORY]
+
+    async def _strip_buttons(self, chat_id: str, message_id: str) -> None:
+        if self._app is None:
+            return
+        with contextlib.suppress(TelegramError):
+            await self._app.bot.edit_message_reply_markup(
+                chat_id=self._target(chat_id), message_id=int(message_id)
+            )
+
+    def _menu_is_current(self, query: CallbackQuery) -> bool:
+        message = query.message
+        if not isinstance(message, Message):
+            return False
+        on_screen = self._router.inbound(str(message.chat_id))
+        return str(message.message_id) in self._menus.get(on_screen, [])
+
+    async def _refuse_stale_menu(self, query: CallbackQuery) -> None:
+        logger.info("telegram_stale_menu_refused", data=query.data)
+        if isinstance(query.message, Message):
+            await self._strip_buttons(
+                str(query.message.chat_id), str(query.message.message_id)
+            )
 
     async def _send_background_notice(self, chat_id: str, text: str) -> None:
         """Announce a background conversation's output without pasting it in.
@@ -881,7 +983,11 @@ class TelegramConnector(BaseConnector):
                 chunk,
                 operation="send_message_with_id",
             )
-            return _record_sent(str(msg.message_id))
+            message_id = str(msg.message_id)
+            if not self._foreground(chat_id):
+                await self._withdraw_straddling(chat_id, [message_id])
+                return None
+            return _record_sent(message_id)
         except Exception:
             logger.exception("telegram_send_message_with_id_failed", chat_id=chat_id)
             return None
@@ -1003,6 +1109,8 @@ class TelegramConnector(BaseConnector):
         chunk = _activity_chunk(emoji, verb, description)
         text = chunk.source
         async with self._activity_lock(chat_id):
+            if not self._foreground(chat_id):
+                return None
             existing = self._activity_message_id.get(chat_id)
             if existing:
                 if self._activity_last_text.get(chat_id) == text:
@@ -1279,6 +1387,9 @@ class TelegramConnector(BaseConnector):
         inline on mobile; everything else goes as a document, which preserves
         the exact bytes and filename. A photo the API rejects (dimension /
         ratio limits it applies only to photos) is retried as a document.
+
+        An upload the chat switched away from while it was going out is taken
+        back down and reported as not landed.
         """
         if self._app is None:
             return False
@@ -1309,7 +1420,7 @@ class TelegramConnector(BaseConnector):
 
         if as_photo:
             try:
-                await _retry_on_network_error(
+                photo = await _retry_on_network_error(
                     lambda: bot.send_photo(
                         chat_id=self._target(chat_id),
                         photo=data,
@@ -1334,6 +1445,9 @@ class TelegramConnector(BaseConnector):
                 )
                 return False
             else:
+                if not self._foreground(chat_id):
+                    await self._withdraw_straddling(chat_id, [str(photo.message_id)])
+                    return False
                 logger.info(
                     "telegram_file_sent",
                     chat_id=chat_id,
@@ -1344,7 +1458,7 @@ class TelegramConnector(BaseConnector):
                 return True
 
         try:
-            await _retry_on_network_error(
+            document = await _retry_on_network_error(
                 lambda: bot.send_document(
                     chat_id=self._target(chat_id),
                     document=data,
@@ -1361,6 +1475,9 @@ class TelegramConnector(BaseConnector):
             logger.exception(
                 "telegram_send_file_failed", chat_id=chat_id, file_path=file_path
             )
+            return False
+        if not self._foreground(chat_id):
+            await self._withdraw_straddling(chat_id, [str(document.message_id)])
             return False
         logger.info(
             "telegram_file_sent",
@@ -1382,6 +1499,8 @@ class TelegramConnector(BaseConnector):
         """
         suffix = path.suffix.lower()
         if suffix not in _PREVIEW_SUFFIXES or len(data) > _MAX_PREVIEW_BYTES:
+            return
+        if not self._foreground(chat_id):
             return
         try:
             source = data.decode()
@@ -1930,12 +2049,20 @@ class TelegramConnector(BaseConnector):
         if query is None:
             return
 
+        data = query.data or ""
+        is_menu = data.startswith(_MENU_PREFIXES)
+        stale = is_menu and not self._menu_is_current(query)
         try:
-            await query.answer()
+            if stale:
+                await query.answer(_STALE_MENU_TOAST, show_alert=True)
+            else:
+                await query.answer()
         except Exception:
             logger.debug("telegram_callback_answer_failed")
 
-        data = query.data or ""
+        if stale or (is_menu and not self._menu_is_current(query)):
+            await self._refuse_stale_menu(query)
+            return
 
         if data.startswith(_INTERRUPT_PREFIX):
             await self._handle_interrupt_callback(query, data)
@@ -1959,6 +2086,10 @@ class TelegramConnector(BaseConnector):
 
         if data.startswith(_SCREEN_PREFIX):
             await self._handle_screen_callback(query, data)
+            return
+
+        if data.startswith(_RESUME_PREFIX):
+            await self._handle_resume_callback(query, data)
             return
 
         if data.startswith(_INTERACTION_PREFIX):
@@ -2312,6 +2443,25 @@ class TelegramConnector(BaseConnector):
                 )
         except Exception:
             logger.exception("telegram_screen_callback_error", chat_id=chat_id)
+
+    async def _handle_resume_callback(self, query: CallbackQuery, data: str) -> None:
+        """Route a ``/resume`` picker tap to the command; its reply replaces
+        the picker."""
+        if not self._command_handler or not isinstance(query.message, Message):
+            return
+        user_id = str(query.from_user.id) if query.from_user else ""
+        conversation = data[len(_RESUME_PREFIX) :].strip()
+        if not user_id or not conversation:
+            return
+        chat_id = self._router.inbound(str(query.message.chat_id))
+        try:
+            result = await self._command_handler(
+                user_id, "resume", conversation, chat_id, []
+            )
+            if result:
+                await query.edit_message_text(result)
+        except Exception:
+            logger.exception("telegram_resume_callback_error", chat_id=chat_id)
 
     async def _on_error(
         self, update: object, context: ContextTypes.DEFAULT_TYPE

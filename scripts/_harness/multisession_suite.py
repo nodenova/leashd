@@ -1353,6 +1353,73 @@ def s5() -> None:
     check(CURSOR not in last, "and the stream is closed off cleanly")
 
 
+FILE_PROOF = "leak-proof.md"
+DELIVER_FILE = (
+    "Reply with two numbered lines, one full sentence each, on why notes help, "
+    f"then end with this marker alone on its own line: [[leashd:file {FILE_PROOF}]]"
+)
+
+
+def uploads() -> list[dict]:
+    return _get("/control/files?since=0")["files"]
+
+
+@scenario("s32", "a background conversation's file waits for its own screen")
+def s32() -> None:
+    setup(on=1, slots=2)
+    proof = Path(os.environ["APPROVED_DIR"]) / FILE_PROOF
+    proof.write_text("# Leak proof\n")
+    uploaded = len(uploads())
+    before = reply_count(slot(1))
+    msg(DELIVER_FILE)
+    cmd("session", "2")
+    wait_foreground(slot(2))
+    away = call_count()
+    wait_new_reply(slot(1), before)
+    time.sleep(4)
+
+    check(len(uploads()) == uploaded, "nothing is uploaded under #2")
+    check(
+        not [t for t in texts(away) if "Leak proof" in t],
+        "and its contents are not previewed there",
+    )
+
+    cmd("session", "1")
+    wait_foreground(slot(1))
+    wait_for(
+        lambda: len(uploads()) == uploaded + 1, 30, "the file once #1 is on screen"
+    )
+    check(uploads()[-1]["filename"] == FILE_PROOF, "the file arrives under #1")
+
+
+@scenario("s33", "a directory menu left behind cannot reset another conversation")
+def s33() -> None:
+    setup(on=1, slots=2)
+    start = call_count()
+    cmd("dir")
+    menu = wait_for(
+        lambda: [m for m, t in buttoned(start) if "Select directory" in t],
+        30,
+        "the directory menu under #1",
+    )[0]
+    choice = next(d for d in button_data(menu) if d.startswith("dir:"))
+    cmd("session", "2")
+    wait_foreground(slot(2))
+    left = call_count()
+    since_iso = now_iso()
+    tap(menu, choice)
+    time.sleep(4)
+
+    check(
+        bool(log_events(since_iso, "telegram_stale_menu_refused")),
+        "the tap is refused",
+    )
+    check(
+        not [t for t in texts(left, ("editMessageText",)) if "witched to" in t],
+        "and #2 keeps its directory",
+    )
+
+
 @scenario("s22", "walking out and back repeatedly while the answer is written")
 def s22() -> None:
     """One return is not the contract — every return is.
@@ -2050,6 +2117,8 @@ ORDER = [
     "s29",
     "s30",
     "s31",
+    "s32",
+    "s33",
     "s17",
     "s6",
     "s7",

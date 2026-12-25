@@ -1,12 +1,15 @@
 """Engine tests — /test, /dir, /commit, /plan, /edit, /clear, /task, /cancel, /tasks commands."""
 
 import asyncio
+import json
+import os
 import signal
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, create_autospec, patch
 
 import pytest
 
+from leashd.core.claude_history import claude_conversations_dir
 from leashd.core.config import LeashdConfig
 from leashd.core.engine import Engine, PathConfig
 from leashd.core.events import EventBus
@@ -4711,17 +4714,94 @@ class TestResumeCommand:
 
         assert "still running" in result.lower()
 
-    async def test_clear_wipes_the_resumable_token(
+    async def test_clear_keeps_the_cleared_conversation_resumable(
         self, config, audit_logger, policy_engine, mock_connector
     ):
         eng = self._engine(config, audit_logger, policy_engine, mock_connector)
         await eng.handle_message("user1", "hello", "chat1")
         session = eng.session_manager.get("user1", "chat1")
-        await eng.handle_command("user1", "stop", "", "chat1")
-        assert session.resumable_token == "test-session-123"
 
         await eng.handle_command("user1", "clear", "", "chat1")
 
-        assert session.resumable_token is None
+        assert session.agent_resume_token is None
+        assert session.resumable_token == "test-session-123"
         result = await eng.handle_command("user1", "resume", "", "chat1")
-        assert "nothing to resume" in result.lower()
+        assert "resumed" in result.lower()
+        assert session.agent_resume_token == "test-session-123"
+
+    @staticmethod
+    def _transcript(home, cwd, uuid, prompt, mtime):
+        directory = claude_conversations_dir(cwd)
+        directory.mkdir(parents=True, exist_ok=True)
+        path = directory / f"{uuid}.jsonl"
+        record = {"type": "user", "message": {"role": "user", "content": prompt}}
+        path.write_text(json.dumps(record) + "\n")
+        os.utime(path, (mtime, mtime))
+
+    @pytest.fixture
+    def home(self, tmp_path, monkeypatch):
+        home = tmp_path / "home"
+        home.mkdir()
+        monkeypatch.setenv("HOME", str(home))
+        return home
+
+    async def test_resume_after_clear_lists_earlier_conversations(
+        self, config, audit_logger, policy_engine, mock_connector, home
+    ):
+        eng = self._engine(config, audit_logger, policy_engine, mock_connector)
+        await eng.handle_message("user1", "hello", "chat1")
+        session = eng.session_manager.get("user1", "chat1")
+        older = "11111111-1111-4111-8111-111111111111"
+        newer = "22222222-2222-4222-8222-222222222222"
+        self._transcript(home, session.working_directory, older, "old work", 1000)
+        self._transcript(home, session.working_directory, newer, "new work", 2000)
+        await eng.handle_command("user1", "clear", "", "chat1")
+
+        result = await eng.handle_command("user1", "resume", "", "chat1")
+
+        assert result == ""
+        picker = mock_connector.sent_messages[-1]
+        assert picker["text"] == "Pick a conversation to resume:"
+        rows = [row[0] for row in picker["buttons"]]
+        assert [b.callback_data for b in rows] == [
+            f"/resume {newer}",
+            f"/resume {older}",
+        ]
+        assert rows[0].text.startswith("new work")
+
+    async def test_resume_by_id_attaches_that_conversation(
+        self, config, audit_logger, policy_engine, mock_connector, home
+    ):
+        eng = self._engine(config, audit_logger, policy_engine, mock_connector)
+        await eng.handle_message("user1", "hello", "chat1")
+        session = eng.session_manager.get("user1", "chat1")
+        target = "11111111-1111-4111-8111-111111111111"
+        self._transcript(home, session.working_directory, target, "old work", 1000)
+        await eng.handle_command("user1", "clear", "", "chat1")
+
+        result = await eng.handle_command("user1", "resume", target, "chat1")
+
+        assert "old work" in result
+        assert session.agent_resume_token == target
+        assert session.resumable_token == target
+
+    async def test_resume_by_id_refuses_a_conversation_live_elsewhere(
+        self, config, audit_logger, policy_engine, mock_connector, home
+    ):
+        target = "11111111-1111-4111-8111-111111111111"
+
+        class BusyAgent(FakeAgent):
+            def conversations_in_use(self, chat_id):
+                return frozenset({target})
+
+        eng = self._engine(
+            config, audit_logger, policy_engine, mock_connector, agent=BusyAgent()
+        )
+        await eng.handle_message("user1", "hello", "chat1")
+        session = eng.session_manager.get("user1", "chat1")
+        self._transcript(home, session.working_directory, target, "old work", 1000)
+
+        result = await eng.handle_command("user1", "resume", target, "chat1")
+
+        assert "another chat" in result
+        assert session.agent_resume_token == "test-session-123"

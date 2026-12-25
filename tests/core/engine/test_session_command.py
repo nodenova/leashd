@@ -1,5 +1,7 @@
 """Engine tests — /session, the multi-conversation picker for one chat."""
 
+import asyncio
+
 import pytest
 
 from leashd.core.engine import Engine
@@ -464,6 +466,92 @@ class TestSwitch:
 
         assert result == ""
         assert connector.activated_chat_sessions == ["chat1"]
+
+
+class TestOverlappingSwitches:
+    """Taps are handled concurrently, so one can arrive inside another."""
+
+    @staticmethod
+    def _hold_the_first_landing(connector):
+        started, release = asyncio.Event(), asyncio.Event()
+        real_activate = connector.activate_chat_session
+
+        async def activate(chat_id):
+            connector.activate_chat_session = real_activate
+            await real_activate(chat_id)
+            started.set()
+            await release.wait()
+
+        connector.activate_chat_session = activate
+        return started, release
+
+    async def _three_conversations(self, engine, connector):
+        await engine.handle_command("u1", "session", "new", "chat1")
+        await engine.handle_command("u1", "session", "new", "chat1:s2")
+        await engine.handle_command("u1", "session", "1", "chat1:s3")
+        await engine.handle_message("u1", "from two", "chat1:s2")
+        await engine.handle_message("u1", "from three", "chat1:s3")
+        connector.sent_messages.clear()
+        connector.activated_chat_sessions.clear()
+
+    async def test_a_second_switch_waits_for_the_first_to_land(self, engine, connector):
+        await self._three_conversations(engine, connector)
+        started, release = self._hold_the_first_landing(connector)
+        first = asyncio.create_task(
+            engine.handle_command("u1", "session", "2", "chat1")
+        )
+        await started.wait()
+        second = asyncio.create_task(
+            engine.handle_command("u1", "session", "3", "chat1")
+        )
+        await asyncio.sleep(0.05)
+        assert connector.activated_chat_sessions == ["chat1:s2"]
+        release.set()
+        await asyncio.gather(first, second)
+
+        assert connector.activated_chat_sessions == ["chat1:s2", "chat1:s3"]
+        replies = [m["chat_id"] for m in connector.sent_messages if "Echo" in m["text"]]
+        assert replies == ["chat1:s2", "chat1:s3"]
+
+    async def test_the_waiting_switch_leaves_what_the_first_landed_on(
+        self, engine, connector
+    ):
+        await self._three_conversations(engine, connector)
+        retired: list[str] = []
+
+        async def record(chat_id):
+            retired.append(chat_id)
+
+        engine._retire_foreground_stream = record
+        started, release = self._hold_the_first_landing(connector)
+        first = asyncio.create_task(
+            engine.handle_command("u1", "session", "2", "chat1")
+        )
+        await started.wait()
+        second = asyncio.create_task(
+            engine.handle_command("u1", "session", "3", "chat1")
+        )
+        await asyncio.sleep(0.05)
+        release.set()
+        await asyncio.gather(first, second)
+
+        assert retired == ["chat1", "chat1:s2"]
+
+    async def test_a_double_tap_lands_once(self, engine, connector):
+        await self._three_conversations(engine, connector)
+        started, release = self._hold_the_first_landing(connector)
+        taps = [
+            asyncio.create_task(engine.handle_command("u1", "session", "2", "chat1"))
+        ]
+        await started.wait()
+        taps.append(
+            asyncio.create_task(engine.handle_command("u1", "session", "2", "chat1"))
+        )
+        await asyncio.sleep(0.05)
+        release.set()
+        await asyncio.gather(*taps)
+
+        assert connector.activated_chat_sessions == ["chat1:s2"]
 
 
 async def _late_reply(engine, chat_id, content):

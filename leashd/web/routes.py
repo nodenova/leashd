@@ -38,7 +38,7 @@ if TYPE_CHECKING:
 
 _VALID_EFFORTS = {"low", "medium", "high", "xhigh", "max"}
 _VALID_MODES = {"default", "plan", "auto"}
-_VALID_BROWSER_BACKENDS = {"playwright", "agent-browser"}
+_VALID_BROWSER_BACKENDS = {"auto", "playwright", "agent-browser"}
 _VALID_CONFIG_SECTIONS = {"agent", "browser"}
 _SETTING_FIELDS = set(SETTING_FIELDS)
 

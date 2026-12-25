@@ -24,7 +24,7 @@ leashd is controlled entirely from the command line. The `leashd` command manage
 | `leashd ws show <name>` | Show workspace details |
 | `leashd ws list` | List all workspaces |
 | `leashd browser show` | Show browser settings (backend, headless, profile) |
-| `leashd browser set-backend <backend>` | Switch backend: `playwright` or `agent-browser` |
+| `leashd browser set-backend <backend>` | Switch backend: `auto`, `playwright` or `agent-browser` |
 | `leashd browser headless [on\|off]` | Show or toggle headless mode |
 | `leashd browser set-profile <path>` | Set browser profile directory for `/web` |
 | `leashd browser clear-profile` | Clear browser profile (use temporary) |
@@ -141,10 +141,12 @@ Displays backend, headless mode, and profile path.
 ```bash
 leashd browser set-backend playwright       # Playwright MCP
 leashd browser set-backend agent-browser    # agent-browser CLI (default)
+leashd browser set-backend auto             # Claude in Chrome, else agent-browser
 ```
 
 - **`playwright`** — uses Playwright MCP server via `.mcp.json`. Provides 28 browser tools to the `claude` session.
 - **`agent-browser`** — uses the agent-browser CLI skill instead. Installs the skill automatically on switch; Playwright MCP is disabled. This is the default.
+- **`auto`** — uses Claude in Chrome when this host supports it and Chrome is connected, agent-browser otherwise. See [Claude in Chrome](browser-testing.md#claude-in-chrome-auto-backend). `leashd browser show` prints the connection state.
 
 ### Headless Mode
 

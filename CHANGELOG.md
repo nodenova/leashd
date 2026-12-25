@@ -4,6 +4,11 @@
 - **changed**: leashd is attributed to NOVA AI SW LIMITED (trading as NodeNova): package authors and maintainers, a NOTICE file shipped with the package, and the homepage at nodenova.co.uk.
 - **changed**: repository, documentation, changelog and issue links point at github.com/nodenova/leashd.
 - **fixed**: CI E2E tests run on Ubuntu 24.04, since Playwright cannot install Chromium on the Ubuntu 26.04 `ubuntu-latest` runner.
+- **fixed**: files from a Telegram conversation that is off screen no longer land under the one you are reading; they wait until you open theirs, and a switch no longer leaves its tool line or a half-sent prompt behind.
+- **fixed**: a reply, status line or file still being sent when you switch Telegram conversations is taken back down instead of landing under the next one, and quick taps switch one at a time.
+- **fixed**: `/dir`, `/ws`, `/git`, `/screen` and terminate-confirm buttons in Telegram act only on the conversation that posted them; they expire when you switch away or the daemon restarts.
+- **added**: `/resume` lists the directory's earlier Claude Code conversations as buttons, including ones dropped by `/clear`, and attaches the one you pick (`/resume <id>` works too).
+- **added**: `leashd browser set-backend auto` drives your own Chrome through Claude in Chrome when it is connected and falls back to agent-browser; `/task` stays on agent-browser, and JavaScript, network reads and uploads in your Chrome always ask.
 
 ## [2.6.0] - 2026-11-28
 - **added**: Telegram voice notes and audio files are transcribed on your machine, echoed back as `🎙 …` and sent to the agent as text, by built-in mlx-whisper on Apple Silicon (`leashd[voice]`) or by any command set in `LEASHD_TRANSCRIBE_COMMAND`.

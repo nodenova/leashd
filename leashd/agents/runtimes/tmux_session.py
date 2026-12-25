@@ -55,10 +55,21 @@ from leashd.agents.runtimes.tmux_manifest import (
     session_id_from_tmux_name,
     write_manifest,
 )
+from leashd.claude_in_chrome import (
+    BACKEND_AUTO,
+    ENABLE_ENV,
+    build_claude_in_chrome_env,
+    prefers_claude_in_chrome,
+)
 from leashd.core.events import BACKGROUND_AGENTS, LATE_REPLY, SESSION_TITLED, Event
 from leashd.core.safety.gatekeeper import FILE_EDIT_TOOLS
 from leashd.core.safety.policy import normalize_tool_name
 from leashd.exceptions import AgentError
+from leashd.plugins.builtin.browser_tools import (
+    CLAUDE_IN_CHROME_NAVIGATE,
+    expand_claude_in_chrome_alias,
+    is_claude_in_chrome_alias,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Coroutine, Iterable, Sequence
@@ -372,7 +383,9 @@ def native_allow_rules(
     condition would be worse than skipping the rule: ``plan-file-writes``
     allows ``Write``/``Edit`` *only* under ``.plan``/``.claude/plans/``, so
     emitting a bare ``Write`` would natively clear edits to every path.
-    Bare ``Bash`` is never emitted.
+    Bare ``Bash`` is never emitted, nor is Claude in Chrome's ``navigate``: a
+    tool name carries no URL, and a native allow would clear ``javascript:`` and
+    ``file:`` along with web pages.
     """
     allow: list[str] = []
     for rule in policy_rules:
@@ -385,7 +398,7 @@ def native_allow_rules(
             continue
         for tool in getattr(rule, "tools", None) or []:
             if isinstance(tool, str) and tool and tool != "Bash":
-                allow.append(tool)
+                allow.extend(expand_claude_in_chrome_alias(tool))
     for key in auto_approved_tools:
         if not isinstance(key, str) or not key:
             continue
@@ -393,7 +406,7 @@ def native_allow_rules(
             command = key[len(_BASH_AUTO_APPROVE_PREFIX) :].strip()
             if command:
                 allow.append(f"Bash({command}:*)")
-        elif key != "Bash":
+        elif key not in ("Bash", CLAUDE_IN_CHROME_NAVIGATE) and " " not in key:
             allow.append(key)
     return sorted(dict.fromkeys(allow))
 
@@ -587,6 +600,12 @@ def native_ask_rules(policy_rules: Iterable[Any]) -> tuple[list[str], list[str]]
     ``permissions.deny`` — its path globs are exact, and it must hold even if
     the hook itself fails.
 
+    Claude in Chrome rules are not mirrored. An ask rule makes claude draw a
+    dialog of its own for those tools ("wants to navigate on …") that the
+    ``PermissionRequest`` answer does not clear, which hung the pane. Their
+    verdict is the ``PreToolUse`` one, which claude 2.1.333 waits for in auto
+    mode and takes over its own prompt.
+
     Returns ``(rules, mirrored_rule_names)``. The names tell
     :meth:`ToolGatekeeper.check_auto_gated` which verdicts it may hand to the
     native prompt instead of blocking on a hook claude ignores.
@@ -612,7 +631,10 @@ def native_ask_rules(policy_rules: Iterable[Any]) -> tuple[list[str], list[str]]
             emitted += [
                 tool
                 for tool in getattr(rule, "tools", None) or []
-                if isinstance(tool, str) and tool and tool != "Bash"
+                if isinstance(tool, str)
+                and tool
+                and tool != "Bash"
+                and not is_claude_in_chrome_alias(tool)
             ]
         # A path-pattern rule (the credential floor) is skipped: gitignore globs
         # cannot express the analyzer's regexes, and `permissions.deny` already
@@ -2388,6 +2410,8 @@ class TmuxClaudeSession:
         # fixed for the process lifetime, so the agent re-delivers a changed
         # instruction in-band (see TmuxAgent.execute reused-pane branch).
         self.applied_system_prompt: str | None = None
+        self.has_claude_in_chrome = False
+        self.prefers_claude_in_chrome = False
         # Stage 2 native-dialog watcher: a per-session background task that
         # polls the pane for any actionable native dialog the existing
         # drives don't handle (WebFetch consent, Bash consent, future
@@ -4978,6 +5002,8 @@ class TmuxSessionManager:
             native_auto_allowed=bool(cs.native_auto_allowed),
             native_auto_active=bool(cs.native_auto_active),
             native_ask_rules=sorted(cs.native_ask_rules),
+            has_claude_in_chrome=bool(cs.has_claude_in_chrome),
+            prefers_claude_in_chrome=bool(cs.prefers_claude_in_chrome),
             applied_system_prompt=cs.applied_system_prompt,
             append_system_prompt_path=(
                 str(cs.append_system_prompt_path)
@@ -5612,7 +5638,11 @@ class TmuxSessionManager:
             "x": self._config.tmux_terminal_cols,
             "y": self._config.tmux_terminal_rows,
         }
-        browser_env = build_agent_browser_env(self._config, session)
+        chrome_env = build_claude_in_chrome_env(self._config, session)
+        browser_env = {
+            **build_agent_browser_env(self._config, session),
+            **chrome_env,
+        }
         if browser_env:
             new_session_kwargs["environment"] = browser_env
         try:
@@ -5655,6 +5685,8 @@ class TmuxSessionManager:
         )
         cs.applied_system_prompt = append_system_prompt
         cs.append_system_prompt_path = sysprompt_path
+        cs.has_claude_in_chrome = chrome_env.get(ENABLE_ENV) == "1"
+        cs.prefers_claude_in_chrome = prefers_claude_in_chrome(self._config, session)
         cs.native_auto_active = perm_mode == "auto"
         if cs.native_auto_active:
             cs.native_ask_rules = frozenset(self.native_ask_for_policy()[1])
@@ -6134,6 +6166,7 @@ class TmuxSessionManager:
                     native_ask_rules=cs.native_ask_rules,
                     call_id=tool_use_id or None,
                     policies=not (auto_passthrough and self.full_auto),
+                    claude_in_chrome=self._uses_claude_in_chrome(cs),
                 )
                 if gated is None:
                     return _hook_passthrough()
@@ -6158,6 +6191,7 @@ class TmuxSessionManager:
                 session_mode=cs.mode,
                 task_run_id=cs.task_run_id,
                 call_id=tool_use_id or None,
+                claude_in_chrome=self._uses_claude_in_chrome(cs),
             )
             return _permission_to_hook(result)
 
@@ -6195,6 +6229,14 @@ class TmuxSessionManager:
             cs.native_auto_active
             and cs.mode == "auto"
             and (cs.task_run_id is None or cs.native_auto_allowed)
+        )
+
+    def _uses_claude_in_chrome(self, cs: TmuxClaudeSession) -> bool:
+        return (
+            cs.has_claude_in_chrome
+            and cs.prefers_claude_in_chrome
+            and cs.task_run_id is None
+            and self._config.browser_backend == BACKEND_AUTO
         )
 
     def _record_tool_finished(
@@ -6501,6 +6543,7 @@ class TmuxSessionManager:
             session_mode=cs.mode,
             task_run_id=cs.task_run_id,
             call_id=cs.hooked_call_id(tool_name, tool_input),
+            claude_in_chrome=self._uses_claude_in_chrome(cs),
         )
         hook_out = _permission_to_hook(result)
         self._note_tool_decision(cs, tool_name, tool_input, hook_out)
@@ -6679,6 +6722,7 @@ class TmuxSessionManager:
             call_id=str(body.get("tool_use_id") or "")
             or cs.hooked_call_id(tool_name, tool_input),
             policies=not (self.full_auto and self._runs_native_auto(cs)),
+            claude_in_chrome=self._uses_claude_in_chrome(cs),
         )
         hook_out = _permission_to_hook(result)
         swapped = _deny_without_ending_the_turn(tool_name, tool_input, hook_out)
@@ -7763,6 +7807,8 @@ class TmuxSessionManager:
         )
         cs.adopted = True
         cs.native_auto_active = manifest.native_auto_active
+        cs.has_claude_in_chrome = manifest.has_claude_in_chrome
+        cs.prefers_claude_in_chrome = manifest.prefers_claude_in_chrome
         # From the manifest, not recomputed: the adopted pane is still running
         # against the settings file it was spawned with, so a policy edit since
         # then must not change which verdicts leashd hands to the native prompt.

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import glob
 import hashlib
 import math
 import os
@@ -11,8 +12,9 @@ import shlex
 import signal
 import time
 import uuid
+from datetime import datetime, timezone
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, NamedTuple
 
 import structlog
 from pydantic import BaseModel, ConfigDict
@@ -20,6 +22,7 @@ from pydantic import BaseModel, ConfigDict
 from leashd.agents.runtimes._helpers import is_retryable_error
 from leashd.agents.types import PermissionAllow, PermissionDeny
 from leashd.browser_profile import profile_in_use, prune_restore_state
+from leashd.claude_in_chrome import BACKEND_AUTO, uses_agent_browser
 from leashd.connectors.base import Attachment, InlineButton
 from leashd.core import plan_gate
 from leashd.core.chat_sessions import (
@@ -30,6 +33,12 @@ from leashd.core.chat_sessions import (
     compose,
     index_of,
     slot_label,
+)
+from leashd.core.claude_history import (
+    ClaudeConversation,
+    find_conversation,
+    list_conversations,
+    looks_like_conversation_ref,
 )
 from leashd.core.config import build_directory_names, ensure_leashd_dir
 from leashd.core.events import (
@@ -175,6 +184,17 @@ _SCREEN_BUTTON_CHARS = 48
 _BROWSER_SHUTDOWN_POLL_SECONDS = 0.3
 
 
+def _ago(now: datetime, then: datetime) -> str:
+    seconds = max(0, int((now - then).total_seconds()))
+    if seconds < 60:
+        return "just now"
+    if seconds < 3600:
+        return f"{seconds // 60}m ago"
+    if seconds < 86400:
+        return f"{seconds // 3600}h ago"
+    return f"{seconds // 86400}d ago"
+
+
 def _digest(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8", "replace")).hexdigest()
 
@@ -236,6 +256,12 @@ def _file_size(path: Path) -> int | None:
         return path.stat().st_size
     except OSError:
         return None
+
+
+class _HeldFile(NamedTuple):
+    session_id: str
+    path: str
+    trigger: str
 
 
 class _ToolCallbackState:
@@ -784,6 +810,7 @@ class Engine:
             approval_coordinator=self.approval_coordinator,
             approval_timeout=config.approval_timeout_seconds,
             browser_auto_approve=config.browser_auto_approve,
+            claude_in_chrome=config.browser_backend == BACKEND_AUTO,
             trusted_ssh_hosts=config.trusted_ssh_hosts,
         )
 
@@ -807,6 +834,8 @@ class Engine:
         self._background_notice_lock = asyncio.Lock()
         self._chat_session_banners: dict[str, str] = {}
         self._chat_stream_tail: dict[str, tuple[str, str]] = {}
+        self._held_files: dict[str, list[_HeldFile]] = {}
+        self._chat_switch_locks: dict[str, asyncio.Lock] = {}
         # Strong refs to the turns adopted from a previous daemon (asyncio only
         # weak-refs tasks), self-pruning via the done-callback.
         self._reattach_tasks: set[asyncio.Task[None]] = set()
@@ -1029,7 +1058,7 @@ class Engine:
         """Close any live browser the agent opened (agent-browser session or
         Playwright MCP) and drop the tab set Chrome would otherwise replay."""
         try:
-            if backend == "agent-browser":
+            if uses_agent_browser(backend):
                 proc = await asyncio.create_subprocess_exec(
                     "agent-browser",
                     "close",
@@ -1113,6 +1142,9 @@ class Engine:
             self.config = new_config
             self.agent.update_config(new_config)
             self._gatekeeper.set_browser_auto_approve(new_config.browser_auto_approve)
+            self._gatekeeper.set_claude_in_chrome(
+                new_config.browser_backend == BACKEND_AUTO
+            )
             self._gatekeeper.set_trusted_ssh_hosts(new_config.trusted_ssh_hosts)
             await self.event_bus.emit(
                 Event(
@@ -2402,9 +2434,16 @@ class Engine:
                 )
             )
             await self._cleanup_session(session, chat_id, same_directory=True)
+            cleared_token = session.agent_resume_token or session.resumable_token
             await self.session_manager.reset(user_id, chat_id)
+            if cleared_token:
+                session.resumable_token = cleared_token
+                await self.session_manager.save(session)
             logger.info("session_cleared", user_id=user_id, chat_id=chat_id)
-            return "Session cleared. Next message starts a fresh conversation."
+            return (
+                "Session cleared. Next message starts a fresh conversation. "
+                "/resume brings back an earlier one."
+            )
 
         if command == "status":
             mode = "accept edits" if session.mode == "edit" else session.mode
@@ -2507,6 +2546,10 @@ class Engine:
 
         Delivery is an egress channel, so every accepted upload and every
         refusal is recorded in the audit trail alongside tool decisions.
+
+        A conversation off screen has its files held until the chat comes back
+        to it: an upload carries nothing that names its conversation, so it
+        would read as an answer from whichever one is showing.
         """
         paths, refusals = resolve_outgoing_files(
             raw_paths,
@@ -2524,10 +2567,16 @@ class Engine:
         errors = list(refusals)
         delivered: list[Path] = []
         for path in paths:
+            if self.connector and not self.connector.chat_session_visible(chat_id):
+                self._hold_file(chat_id, session, path, trigger)
+                continue
             label = display_name(path, session.working_directory)
             sent = False
             if self.connector:
                 sent = await self.connector.send_file(chat_id, str(path), caption=label)
+                if not sent and not self.connector.chat_session_visible(chat_id):
+                    self._hold_file(chat_id, session, path, trigger)
+                    continue
             self.audit.log_file_delivery(
                 session.session_id,
                 chat_id=chat_id,
@@ -2547,12 +2596,42 @@ class Engine:
             logger.info("file_delivery_rejected", chat_id=chat_id, reasons=errors)
         return delivered, errors
 
+    def _hold_file(
+        self, chat_id: str, session: Session, path: Path, trigger: str
+    ) -> None:
+        held = self._held_files.setdefault(chat_id, [])
+        held.append(_HeldFile(session.session_id, str(path), trigger))
+        logger.info(
+            "file_delivery_held", chat_id=chat_id, path=str(path), pending=len(held)
+        )
+
+    async def _release_held_files(self, session: Session) -> None:
+        """Send the files a conversation produced while it was off screen.
+
+        Each one passes the delivery gate again, because the file on disk may
+        have changed since. Files held for a conversation that has since been
+        terminated or cleared are dropped, not handed to the slot's next one.
+        """
+        chat_id = session.chat_id
+        for held in self._held_files.pop(chat_id, []):
+            if held.session_id != session.session_id:
+                logger.info("file_delivery_dropped", chat_id=chat_id, path=held.path)
+                continue
+            await self._deliver_and_report(
+                chat_id, session, [glob.escape(held.path)], held.trigger
+            )
+
     async def _deliver_marked_files(
         self, chat_id: str, session: Session, raw_paths: list[str]
     ) -> None:
         """Deliver files the agent asked for via ``[[leashd:file …]]`` markers."""
+        await self._deliver_and_report(chat_id, session, raw_paths, "marker")
+
+    async def _deliver_and_report(
+        self, chat_id: str, session: Session, raw_paths: list[str], trigger: str
+    ) -> None:
         _delivered, errors = await self._deliver_files(
-            chat_id, session, raw_paths, trigger="marker"
+            chat_id, session, raw_paths, trigger=trigger
         )
         if errors and self.connector:
             await self.connector.send_message(
@@ -3056,17 +3135,36 @@ class Engine:
             if not token.isdigit():
                 return "Usage: /session <n>"
             return f"No conversation {slot_label(int(token))} in this chat."
-        if target.chat_id == chat_id:
-            await self._send_transient(chat_id, f"▸ {target.name}")
-            if chat_id not in self._active_responders:
-                session = await self.session_manager.get_or_create(
-                    user_id, target.chat_id, target.working_directory
-                )
-                await self._replay_chat_session_transcript(session)
+        if target.chat_id == chat_id and await self._stay_on_chat_session(
+            target, user_id
+        ):
             return ""
 
         await self._attach_chat_session(target, user_id, leaving=chat_id)
         return ""
+
+    async def _stay_on_chat_session(
+        self, target: ChatSessionInfo, user_id: str
+    ) -> bool:
+        """Answer a switch to the conversation already showing.
+
+        False when a switch that was still landing has moved the chat off it.
+        """
+        async with self._chat_switch_lock(target.chat_id):
+            if self.connector is not None and not self.connector.chat_session_visible(
+                target.chat_id
+            ):
+                return False
+            await self._send_transient(target.chat_id, f"▸ {target.name}")
+            if target.chat_id not in self._active_responders:
+                session = await self.session_manager.get_or_create(
+                    user_id, target.chat_id, target.working_directory
+                )
+                await self._replay_chat_session_transcript(session)
+            return True
+
+    def _chat_switch_lock(self, chat_id: str) -> asyncio.Lock:
+        return self._chat_switch_locks.setdefault(base_of(chat_id), asyncio.Lock())
 
     async def _retire_foreground_stream(self, chat_id: str) -> None:
         """Withdraw a half-streamed reply the chat is about to move off.
@@ -3122,7 +3220,40 @@ class Engine:
         gets the conversation's last reply replayed instead, as a message of
         its own rather than folded into the banner, which the next thing the
         user says clears.
+
+        One switch at a time per chat. Each is several Telegram calls long and
+        taps are handled concurrently, so a second one overtaking the first let
+        the first put its conversation back into a chat that had moved on.
+        Held files go out after the lock: an upload can outlast the user's
+        patience, and the next switch must not wait for it.
         """
+        async with self._chat_switch_lock(target.chat_id):
+            session = await self._land_on_chat_session(
+                target, user_id, leaving=leaving, banner=banner
+            )
+        await self._release_held_files(session)
+
+    async def _land_on_chat_session(
+        self,
+        target: ChatSessionInfo,
+        user_id: str,
+        *,
+        leaving: str | None,
+        banner: bool,
+    ) -> Session:
+        """Carry out one switch, from whichever conversation is showing.
+
+        *leaving* is what the chat showed when the user asked. A switch that
+        had to wait its turn leaves whatever the one before it landed on, and
+        has nothing to do when that is where it was headed.
+        """
+        if leaving is not None and self.connector is not None:
+            showing = self.connector.foreground_chat_session(target.chat_id)
+            if showing == target.chat_id and leaving != showing:
+                return await self.session_manager.get_or_create(
+                    user_id, target.chat_id, target.working_directory
+                )
+            leaving = showing
         if leaving is not None and leaving != target.chat_id:
             await self._retire_foreground_stream(leaving)
             await self._withdraw_background_notice(leaving)
@@ -3159,6 +3290,7 @@ class Engine:
             busy=target.busy,
             resumed=resumed,
         )
+        return session
 
     async def _persist_foreground(
         self, session: Session, user_id: str, *, leaving: str | None
@@ -3790,12 +3922,36 @@ class Engine:
         user_id: str,
         attachments: list[Attachment] | None = None,
     ) -> str:
-        """Reattach the conversation the agent was in before a timeout,
-        interrupt, or /stop dropped it."""
+        """Pick one of the directory's Claude Code conversations to continue,
+        or reattach the one a timeout, interrupt, /stop or /clear dropped."""
         if self._executing_sessions.get(chat_id):
             return "An agent is still running here. Send /stop first, then /resume."
 
         text = args.strip()
+        if text and looks_like_conversation_ref(text):
+            conversation = await asyncio.to_thread(
+                find_conversation, session.working_directory, text
+            )
+            if conversation is not None:
+                return await self._attach_conversation(
+                    session, conversation, chat_id, user_id
+                )
+
+        if not text and self.connector:
+            conversations = await asyncio.to_thread(
+                list_conversations,
+                session.working_directory,
+                exclude=self._conversations_in_use(chat_id),
+            )
+            if conversations:
+                await self.connector.send_message(
+                    chat_id,
+                    "Pick a conversation to resume:",
+                    buttons=self._resume_picker_buttons(session, conversations),
+                )
+                self._bury_chat_stream_tail(chat_id)
+                return ""
+
         if session.agent_resume_token:
             if not text:
                 return "This conversation is already live — just send your message."
@@ -3828,6 +3984,70 @@ class Engine:
         return (
             "\u21a9\ufe0f Resumed the previous conversation. "
             "Your next message continues where it left off."
+        )
+
+    def _conversations_in_use(self, chat_id: str) -> frozenset[str]:
+        in_use = getattr(self.agent, "conversations_in_use", None)
+        if in_use is None:
+            return frozenset()
+        result = in_use(chat_id)
+        return result if isinstance(result, frozenset) else frozenset()
+
+    @staticmethod
+    def _resume_picker_buttons(
+        session: Session, conversations: list[ClaudeConversation]
+    ) -> list[list[InlineButton]]:
+        now = datetime.now(timezone.utc)
+        rows: list[list[InlineButton]] = []
+        for conversation in conversations:
+            if conversation.uuid == session.agent_resume_token:
+                marker = "\u25b8 "
+            elif conversation.uuid == session.resumable_token:
+                marker = "\u21a9 "
+            else:
+                marker = ""
+            age = _ago(now, conversation.modified)
+            rows.append(
+                [
+                    InlineButton(
+                        text=f"{marker}{conversation.title} \u00b7 {age}",
+                        callback_data=f"/resume {conversation.uuid}",
+                    )
+                ]
+            )
+        return rows
+
+    async def _attach_conversation(
+        self,
+        session: Session,
+        conversation: ClaudeConversation,
+        chat_id: str,
+        user_id: str,
+    ) -> str:
+        if conversation.uuid in self._conversations_in_use(chat_id):
+            return (
+                "That conversation is open in another chat right now. "
+                "Finish or /stop it there first."
+            )
+        if conversation.uuid == session.agent_resume_token:
+            return "This conversation is already live \u2014 just send your message."
+
+        await self._cleanup_session(session, chat_id, same_directory=True)
+        session.agent_resume_token = conversation.uuid
+        session.resumable_token = conversation.uuid
+        session.title = conversation.title
+        await self.session_manager.save(session)
+        logger.info(
+            "session_resumed",
+            user_id=user_id,
+            chat_id=chat_id,
+            session_id=session.session_id,
+            agent_resume_token=conversation.uuid,
+            picked=True,
+        )
+        return (
+            f"\u21a9\ufe0f Resumed \u201c{conversation.title}\u201d. "
+            "Your next message continues it."
         )
 
     async def _handle_tasks_command(self, _user_id: str, chat_id: str) -> str:

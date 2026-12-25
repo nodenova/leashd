@@ -165,7 +165,7 @@ class LeashdConfig(BaseSettings):
     default_mode: Literal["default", "plan", "auto"] = "auto"
     full_auto: bool = False
 
-    browser_backend: Literal["playwright", "agent-browser"] = "agent-browser"
+    browser_backend: Literal["auto", "playwright", "agent-browser"] = "agent-browser"
     browser_user_data_dir: str | None = None
     browser_headless: bool = True
     browser_auto_approve: bool = True

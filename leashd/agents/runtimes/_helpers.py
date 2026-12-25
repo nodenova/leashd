@@ -12,6 +12,11 @@ import structlog
 
 from leashd.browser_launcher import browser_isolation_env
 from leashd.browser_profile import merged_launch_args
+from leashd.claude_in_chrome import (
+    claude_in_chrome_supported,
+    prefers_claude_in_chrome,
+    uses_agent_browser,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -109,6 +114,15 @@ AGENT_BROWSER_GUIDANCE = (
     "anti-bot challenges. After `agent-browser open`, wait for the real content "
     "(`agent-browser wait`) before reading the page, and retry once if a "
     "challenge is still showing; locally these clear within seconds."
+)
+
+CLAUDE_IN_CHROME_GUIDANCE = (
+    "For any browser work use Claude in Chrome: the `mcp__claude-in-chrome__*` "
+    "tools, loaded with ToolSearch when they are deferred. It drives the user's "
+    "own Chrome and logins, so work in a new tab, leave their other tabs alone "
+    "and close yours when you finish. Use agent-browser only when those tools "
+    "are missing or report that no browser is connected; while Chrome is "
+    "connected leashd refuses agent-browser commands."
 )
 
 PermissionMode = Literal["default", "acceptEdits", "plan", "auto", "bypassPermissions"]
@@ -252,7 +266,9 @@ def build_runtime_guidance(config: LeashdConfig, session: Session) -> str:
     blocks: list[str] = []
     if _is_uv_project(session.working_directory, session.workspace_directories):
         blocks.append(UV_PROJECT_GUIDANCE)
-    if config.browser_backend == "agent-browser":
+    if prefers_claude_in_chrome(config, session) and claude_in_chrome_supported():
+        blocks.append(CLAUDE_IN_CHROME_GUIDANCE)
+    elif uses_agent_browser(config.browser_backend):
         blocks.append(AGENT_BROWSER_GUIDANCE)
     blocks.append(FILE_DELIVERY_GUIDANCE)
     return "\n\n".join(blocks)
@@ -337,7 +353,7 @@ def build_agent_cli_args(
         args += ["--allowedTools", ",".join(allowed)]
 
     disallowed = list(config.disallowed_tools) if config.disallowed_tools else []
-    if config.browser_backend == "agent-browser":
+    if uses_agent_browser(config.browser_backend):
         from leashd.plugins.builtin.browser_tools import ALL_BROWSER_TOOLS
 
         disallowed = list(
@@ -359,7 +375,7 @@ def build_agent_cli_args(
     leashd_servers = config.mcp_servers
     if local_servers or leashd_servers:
         merged = {**local_servers, **leashd_servers}
-        if config.browser_backend == "agent-browser":
+        if uses_agent_browser(config.browser_backend):
             merged.pop("playwright", None)
         if merged:
             args += ["--mcp-config", json.dumps({"mcpServers": merged})]
@@ -397,7 +413,7 @@ def build_agent_browser_env(config: LeashdConfig, session: Session) -> dict[str,
     On macOS Chrome is started through :mod:`leashd.browser_launcher`, so a
     Force Quit of Chrome cannot take the daemon down with it.
     """
-    if config.browser_backend != "agent-browser":
+    if not uses_agent_browser(config.browser_backend):
         return {}
     from leashd.plugins.builtin.browser_tools import SCREENSHOT_SAVE_DIR
 

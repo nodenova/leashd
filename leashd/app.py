@@ -14,6 +14,7 @@ import structlog
 
 from leashd.agents.registry import get_agent
 from leashd.browser_profile import merged_launch_args, prune_restore_state
+from leashd.claude_in_chrome import uses_agent_browser
 from leashd.core.config import LeashdConfig, ensure_leashd_dir
 from leashd.core.engine import Engine, PathConfig
 from leashd.core.events import EventBus
@@ -209,7 +210,7 @@ def build_engine(
         pw["args"] = args_list
         config.mcp_servers["playwright"] = pw
 
-    if config.browser_backend == "agent-browser":
+    if uses_agent_browser(config.browser_backend):
         config.mcp_servers.pop("playwright", None)
         from leashd.skills import ensure_agent_browser_skill
 
@@ -225,7 +226,7 @@ def build_engine(
             resolved = str(Path(config.browser_user_data_dir).expanduser())
             os.environ.setdefault("AGENT_BROWSER_PROFILE", resolved)
             prune_restore_state(Path(resolved))
-        logger.info("browser_backend_configured", backend="agent-browser")
+        logger.info("browser_backend_configured", backend=config.browser_backend)
     else:
         from leashd.plugins.builtin.browser_tools import (
             PLAYWRIGHT_MCP_HINT,

@@ -205,6 +205,10 @@ class BaseConnector(ABC):
         """
         return True
 
+    def foreground_chat_session(self, chat_id: str) -> str:
+        """The conversation *chat_id*'s chat is showing right now."""
+        return chat_id
+
     def discard_prompt(self, prompt_id: str) -> None:  # noqa: B027
         """Forget a prompt that settled before it was ever shown.
 

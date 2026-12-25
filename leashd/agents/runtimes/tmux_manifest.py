@@ -60,6 +60,8 @@ class PaneManifest:
     native_auto_allowed: bool = False
     native_auto_active: bool = False
     native_ask_rules: list[str] = field(default_factory=list)
+    has_claude_in_chrome: bool = False
+    prefers_claude_in_chrome: bool = False
     applied_system_prompt: str | None = None
     append_system_prompt_path: str | None = None
     last_prompt: str = ""

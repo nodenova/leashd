@@ -174,6 +174,11 @@ rules:
       - browser_generate_playwright_test
     action: allow
 
+  - name: claude-in-chrome-readonly
+    tools: ["claude-in-chrome:readonly"]
+    action: allow
+    description: "Read-only Claude in Chrome observation"
+
   - name: codebase-memory-readonly
     tools:
       - search_graph
@@ -417,6 +422,16 @@ rules:
       - browser_install
     action: require_approval
     description: "Browser interaction/mutation"
+
+  - name: claude-in-chrome-privileged
+    tools: ["claude-in-chrome:privileged"]
+    action: require_approval
+    description: "Privileged Claude in Chrome operation (JavaScript, network log, file upload, browser choice, non-web URL)"
+
+  - name: claude-in-chrome-mutations
+    tools: ["claude-in-chrome:mutation"]
+    action: require_approval
+    description: "Claude in Chrome interaction/mutation"
 
   - name: agent-browser-mutations
     tool: Bash

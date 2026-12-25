@@ -15,7 +15,7 @@ ENGINE_MENU_COMMANDS: tuple[tuple[str, str], ...] = (
     ("screen", "Snapshot of the live claude terminal"),
     ("status", "Current session, mode and directory"),
     ("stop", "Stop all ongoing work, keep the session"),
-    ("resume", "Reattach a conversation that was stopped or dropped"),
+    ("resume", "Pick an earlier conversation to continue"),
     ("cancel", "Cancel the active task"),
     ("tasks", "List active and recent tasks"),
     ("web", "Web automation with content-level approval"),

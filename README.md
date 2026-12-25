@@ -256,7 +256,7 @@ Available in both the Web UI and Telegram.
 | `/file <path>` | Send a real file from an approved directory to the chat (globs work) |
 | `/screen` | Snapshot of the live `claude` terminal, with a button per option of any picker on it and an Esc button |
 | `/stop` | Stop all ongoing work without resetting the session |
-| `/resume` | Reattach a conversation dropped by a timeout, interrupt, or `/stop`. `/resume <message>` does both at once |
+| `/resume` | Pick one of the directory's Claude Code conversations to continue, including ones dropped by `/clear`, `/stop` or a timeout. `/resume <id>` attaches one directly; `/resume <message>` reattaches the last one and sends the message |
 | `/cancel` | Cancel the active task in this chat |
 | `/tasks` | List active and recent tasks for this chat |
 | `/plugin` | Manage Claude Code plugins mid-session |
@@ -269,12 +269,13 @@ Claude's own slash commands (`/model`, `/compact`, `/context`, `/cost`, `/help`,
 
 ## Browser automation
 
-Two backends power `/web` and the `/task` verify pass, both gated by the same safety pipeline:
+Two backends power `/web` and the `/task` verify pass, and `auto` adds your own Chrome. All are gated by the same safety pipeline:
 
 | Backend | Install | Best for |
 |---|---|---|
 | [agent-browser](https://github.com/vercel-labs/agent-browser) *(default)* | `npm i -g agent-browser && agent-browser install` | Fast Rust CLI, accessibility-tree snapshots with deterministic refs (`@e1`), headless by default, cloud providers + iOS Simulator |
 | [Playwright MCP](https://github.com/playwright-community/mcp) *(optional)* | Node.js + `npx playwright install chromium` | MCP-native tooling |
+| [Claude in Chrome](https://code.claude.com/docs/en/chrome) *(`leashd browser set-backend auto`)* | The Claude extension, then `claude --chrome` once | Your own logged-in Chrome instead of a second window; agent-browser takes over when Chrome is not connected, and always for `/task` |
 
 agent-browser browsing runs without asking by default (`leashd browser auto-approve off` to tap for each step). `auth` / `cookies` / `storage` / `clipboard` stay policy-gated and are never auto-approved. `/web` sessions checkpoint their progress, so a crash mid-workflow resumes instead of restarting.
 

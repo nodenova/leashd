@@ -1,4 +1,5 @@
-"""Browser tools plugin — observability for Playwright MCP and agent-browser.
+"""Browser tools plugin — observability for Playwright MCP, agent-browser and
+Claude in Chrome.
 
 The ``agent-browser`` command tables below track the CLI's subcommand surface
 (verified against 0.33.0) and sort it into four tiers:
@@ -28,12 +29,17 @@ from __future__ import annotations
 
 import re
 import shutil
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 import structlog
 from pydantic import BaseModel, ConfigDict
 
 from leashd.core.events import TOOL_ALLOWED, TOOL_DENIED, TOOL_GATED
+from leashd.core.safety.analyzer import (
+    command_units,
+    inline_shell_script,
+    strip_benign_prefixes,
+)
 from leashd.core.safety.policy import normalize_tool_name
 from leashd.plugins.base import LeashdPlugin, PluginMeta
 
@@ -128,9 +134,221 @@ BROWSER_TOOL_SETS: dict[str, BrowserToolSet] = {
         press_key_tool="agent-browser press",
         new_tab_tool="agent-browser tab new",
     ),
+    "claude-in-chrome": BrowserToolSet(
+        snap_tool="mcp__claude-in-chrome__read_page",
+        screenshot_tool="mcp__claude-in-chrome__computer (action: screenshot)",
+        eval_tool="mcp__claude-in-chrome__javascript_tool",
+        click_tool="mcp__claude-in-chrome__computer (action: left_click)",
+        type_tool="mcp__claude-in-chrome__computer (action: type)",
+        navigate_tool="mcp__claude-in-chrome__navigate",
+        press_key_tool="mcp__claude-in-chrome__computer (action: key)",
+        new_tab_tool="mcp__claude-in-chrome__tabs_create_mcp",
+    ),
 }
 
 SCREENSHOT_SAVE_DIR = ".leashd"
+
+CLAUDE_IN_CHROME_PREFIX = "mcp__claude-in-chrome__"
+
+CLAUDE_IN_CHROME_NAVIGATE = f"{CLAUDE_IN_CHROME_PREFIX}navigate"
+
+ClaudeInChromeTier = Literal["readonly", "mutation", "privileged"]
+
+_CLAUDE_IN_CHROME_TOOL_TIERS: dict[ClaudeInChromeTier, frozenset[str]] = {
+    "readonly": frozenset(
+        {
+            "find",
+            "get_page_text",
+            "list_connected_browsers",
+            "read_console_messages",
+            "read_page",
+            "tabs_context_mcp",
+        }
+    ),
+    "mutation": frozenset(
+        {
+            "computer",
+            "form_input",
+            "gif_creator",
+            "navigate",
+            "resize_window",
+            "tabs_close_mcp",
+            "tabs_create_mcp",
+        }
+    ),
+    "privileged": frozenset(
+        {
+            "file_upload",
+            "javascript_tool",
+            "read_network_requests",
+            "select_browser",
+            "switch_browser",
+            "upload_image",
+        }
+    ),
+}
+
+_CLAUDE_IN_CHROME_BATCH = "browser_batch"
+
+_CLAUDE_IN_CHROME_READONLY_ACTIONS: frozenset[str] = frozenset(
+    {"screenshot", "wait", "zoom"}
+)
+
+_URL_IGNORED_CHARS_RE = re.compile(r"[\x00-\x20\x7f]")
+
+_URL_PREFIX_RE = re.compile(r"^([^/?#\\]*?):")
+
+_HOST_AND_PORT_RE = re.compile(
+    r"^(?:localhost|[a-z0-9-]+(?:\.[a-z0-9-]+)+|\[[0-9a-f:.]+\]):\d{1,5}(?:[/?#]|$)",
+    re.IGNORECASE,
+)
+
+_BRACKETED_HOST_RE = re.compile(r"^\[[0-9a-f:.]+\](?:[/?#]|$)", re.IGNORECASE)
+
+_WEB_URL_SCHEMES: frozenset[str] = frozenset({"http", "https"})
+
+CLAUDE_IN_CHROME_AUTO_APPROVE: frozenset[str] = frozenset(
+    f"{CLAUDE_IN_CHROME_PREFIX}{tool}"
+    for tool in (
+        _CLAUDE_IN_CHROME_TOOL_TIERS["readonly"]
+        | _CLAUDE_IN_CHROME_TOOL_TIERS["mutation"]
+    )
+)
+
+_CLAUDE_IN_CHROME_ALIAS_PREFIX = "claude-in-chrome:"
+
+
+def claude_in_chrome_alias(tier: ClaudeInChromeTier) -> str:
+    """The policy tool name that stands for every call of one tier."""
+    return f"{_CLAUDE_IN_CHROME_ALIAS_PREFIX}{tier}"
+
+
+def is_claude_in_chrome_alias(name: str) -> bool:
+    return name.startswith(_CLAUDE_IN_CHROME_ALIAS_PREFIX)
+
+
+def expand_claude_in_chrome_alias(name: str) -> list[str]:
+    """Real tool names behind a policy alias; any other name is returned as is.
+
+    Only tools that never leave the tier are named, so the result is safe in a
+    native allow rule. ``computer``, ``navigate`` and ``browser_batch`` change
+    tier with their input.
+    """
+    if not is_claude_in_chrome_alias(name):
+        return [name]
+    tier = name.removeprefix(_CLAUDE_IN_CHROME_ALIAS_PREFIX)
+    tools: set[str] = set()
+    for known, members in _CLAUDE_IN_CHROME_TOOL_TIERS.items():
+        if known == tier:
+            tools |= members
+    tools -= {"computer", "navigate"}
+    return sorted(f"{CLAUDE_IN_CHROME_PREFIX}{tool}" for tool in tools)
+
+
+def _non_web_scheme(url: object) -> str | None:
+    """The scheme of a URL that is not plainly a web page, else None.
+
+    Browsers drop whitespace and control characters from a URL before reading
+    its scheme, so they are dropped here too. Anything before the first colon
+    counts as a scheme unless it is ``http(s)`` or an unmistakable host.
+    """
+    text = _URL_IGNORED_CHARS_RE.sub("", str(url or ""))
+    match = _URL_PREFIX_RE.match(text)
+    if match is None or _HOST_AND_PORT_RE.match(text) or _BRACKETED_HOST_RE.match(text):
+        return None
+    scheme = match.group(1).lower()
+    if scheme in _WEB_URL_SCHEMES:
+        return None
+    return scheme if re.fullmatch(r"[a-z][a-z0-9+.-]*", scheme) else "unknown"
+
+
+def _batch_calls(tool_input: dict[str, Any]) -> list[tuple[str, dict[str, Any]]] | None:
+    actions = tool_input.get("actions")
+    if not isinstance(actions, list) or not actions:
+        return None
+    calls: list[tuple[str, dict[str, Any]]] = []
+    for action in actions:
+        if not isinstance(action, dict) or not isinstance(action.get("name"), str):
+            return None
+        inner = action.get("input", {})
+        if not isinstance(inner, dict):
+            return None
+        bare = action["name"].removeprefix(CLAUDE_IN_CHROME_PREFIX)
+        calls.append((f"{CLAUDE_IN_CHROME_PREFIX}{bare}", inner))
+    return calls
+
+
+def classify_claude_in_chrome_call(
+    tool_name: str, tool_input: dict[str, Any]
+) -> ClaudeInChromeTier | None:
+    """Tier of a Claude in Chrome call, or None when leashd does not know it.
+
+    ``javascript_tool`` and network reads can lift session credentials out of
+    the user's own browser, uploads hand over local files, and choosing a
+    browser moves the session to another machine's Chrome, so those are
+    privileged. So is a ``navigate`` to anything but a web page:
+    ``javascript:`` runs code and ``file:`` reads the disk. A batch takes the
+    strictest tier it contains and is privileged when any of it is unknown.
+    """
+    if not tool_name.startswith(CLAUDE_IN_CHROME_PREFIX):
+        return None
+    tool = tool_name.removeprefix(CLAUDE_IN_CHROME_PREFIX)
+    if tool == _CLAUDE_IN_CHROME_BATCH:
+        calls = _batch_calls(tool_input)
+        if calls is None or any(
+            name.removeprefix(CLAUDE_IN_CHROME_PREFIX) == _CLAUDE_IN_CHROME_BATCH
+            for name, _ in calls
+        ):
+            return "privileged"
+        tiers = {classify_claude_in_chrome_call(name, inner) for name, inner in calls}
+        if None in tiers or "privileged" in tiers:
+            return "privileged"
+        return "mutation" if "mutation" in tiers else "readonly"
+    if tool == "computer":
+        action = tool_input.get("action")
+        return (
+            "readonly" if action in _CLAUDE_IN_CHROME_READONLY_ACTIONS else "mutation"
+        )
+    if tool == "navigate" and _non_web_scheme(tool_input.get("url")):
+        return "privileged"
+    for tier, members in _CLAUDE_IN_CHROME_TOOL_TIERS.items():
+        if tool in members:
+            return tier
+    return None
+
+
+def claude_in_chrome_approval_keys(
+    tool_name: str, tool_input: dict[str, Any]
+) -> list[str]:
+    """What has to be granted for a call to run unasked, most sensitive first.
+
+    Keys keep the server prefix. Bare names such as ``find`` or ``navigate``
+    are common enough that a browsing grant would reach other MCP servers.
+    """
+    if tool_name == f"{CLAUDE_IN_CHROME_PREFIX}{_CLAUDE_IN_CHROME_BATCH}":
+        calls = _batch_calls(tool_input)
+        nested = any(name == tool_name for name, _ in calls or [])
+        if calls is None or nested:
+            return [tool_name]
+        privileged: list[str] = []
+        browsing: list[str] = []
+        observing: list[str] = []
+        for name, inner in calls:
+            keys = claude_in_chrome_approval_keys(name, inner)
+            tier = classify_claude_in_chrome_call(name, inner)
+            if tier == "readonly":
+                observing += keys
+            elif tier == "mutation":
+                browsing += keys
+            else:
+                privileged += keys
+        gated = [*privileged, *browsing] or observing
+        return list(dict.fromkeys(gated))
+    if tool_name == CLAUDE_IN_CHROME_NAVIGATE:
+        scheme = _non_web_scheme(tool_input.get("url"))
+        if scheme:
+            return [f"{tool_name} {scheme}:"]
+    return [tool_name]
 
 
 def is_browser_tool(tool_name: str) -> bool:
@@ -386,11 +604,66 @@ def is_agent_browser_command(tool_name: str, tool_input: dict[str, object]) -> b
     return command.startswith("agent-browser")
 
 
+_AGENT_BROWSER_HOUSEKEEPING: frozenset[str] = frozenset(
+    {"close", "doctor", "profiles", "session", "skills"}
+)
+
+_AGENT_BROWSER_HELPER_SCRIPTS: frozenset[str] = frozenset({"search-batch.sh"})
+
+_ENV_ASSIGNMENT_RE = re.compile(r"^[A-Za-z_]\w*=\S*$")
+
+_AGENT_BROWSER_CARRIERS: frozenset[str] = frozenset(
+    {"bunx", "do", "dlx", "else", "exec", "npx", "pnpm", "then", "xargs", "yarn"}
+)
+
+
+def _unit_drives_agent_browser(unit: str) -> bool:
+    script = inline_shell_script(unit)
+    if script is not None:
+        return drives_agent_browser(script)
+    tokens = strip_benign_prefixes(unit).split()
+    carried = False
+    for position, token in enumerate(tokens):
+        head = token.strip("\"'(){}!").rsplit("/", 1)[-1]
+        if not head or _ENV_ASSIGNMENT_RE.match(token):
+            continue
+        if head in _AGENT_BROWSER_HELPER_SCRIPTS:
+            return True
+        if head == "agent-browser" or head.startswith("agent-browser@"):
+            rest = strip_agent_browser_flags(
+                " ".join(["agent-browser", *tokens[position + 1 :]])
+            ).split()
+            return (
+                len(rest) > 1
+                and not rest[1].startswith("-")
+                and rest[1] not in _AGENT_BROWSER_HOUSEKEEPING
+                and "--help" not in rest
+            )
+        if head in _AGENT_BROWSER_CARRIERS:
+            carried = True
+            continue
+        if carried and (head.startswith("-") or head.isdigit()):
+            continue
+        return False
+    return False
+
+
+def drives_agent_browser(command: str) -> bool:
+    """Whether a Bash command opens or drives an agent-browser browser.
+
+    Housekeeping (``close``, ``doctor``, ``--help`` …) opens no window, so it
+    does not count.
+    """
+    return any(_unit_drives_agent_browser(text) for text, _ in command_units(command))
+
+
 class BrowserToolsPlugin(LeashdPlugin):
     meta = PluginMeta(
         name="browser_tools",
         version="0.3.0",
-        description="Observability for Playwright MCP and agent-browser tools",
+        description=(
+            "Observability for Playwright MCP, agent-browser and Claude in Chrome tools"
+        ),
     )
 
     async def initialize(self, context: PluginContext) -> None:
@@ -414,6 +687,13 @@ class BrowserToolsPlugin(LeashdPlugin):
     ) -> tuple[str, bool, str, AgentBrowserTier] | None:
         """Detect a browser tool event → (tool_name, is_mutation, backend, tier)."""
         tool_name = event.data.get("tool_name", "")
+
+        if tool_name.startswith(CLAUDE_IN_CHROME_PREFIX):
+            chrome_tier = classify_claude_in_chrome_call(
+                tool_name, event.data.get("tool_input") or {}
+            )
+            effective: AgentBrowserTier = chrome_tier or "privileged"
+            return tool_name, effective != "readonly", "claude-in-chrome", effective
 
         if is_browser_tool(tool_name):
             normalized = normalize_tool_name(tool_name)

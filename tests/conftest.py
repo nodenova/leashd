@@ -8,6 +8,7 @@ from pathlib import Path
 import pytest
 
 from leashd.connectors.base import Attachment, BaseConnector, InlineButton
+from leashd.core.chat_sessions import base_of
 from leashd.core.config import LeashdConfig
 from leashd.core.events import EventBus
 from leashd.core.interactions import InteractionCoordinator
@@ -48,6 +49,7 @@ class MockConnector(BaseConnector):
     ) -> None:
         super().__init__()
         self.activated_chat_sessions: list[str] = []
+        self._foreground_chat_sessions: dict[str, str] = {}
         self.flushed_chat_sessions: list[tuple[str, int]] = []
         self._chat_sessions = chat_sessions
         self.sent_messages: list[dict] = []
@@ -129,11 +131,15 @@ class MockConnector(BaseConnector):
 
     async def activate_chat_session(self, chat_id: str) -> None:
         self.activated_chat_sessions.append(chat_id)
+        self._foreground_chat_sessions[base_of(chat_id)] = chat_id
 
     def chat_session_visible(self, chat_id: str) -> bool:
         if not self._chat_sessions or not self.activated_chat_sessions:
             return True
         return self.activated_chat_sessions[-1] == chat_id
+
+    def foreground_chat_session(self, chat_id: str) -> str:
+        return self._foreground_chat_sessions.get(base_of(chat_id), base_of(chat_id))
 
     async def flush_chat_session_prompts(self, chat_id: str) -> None:
         self.flushed_chat_sessions.append((chat_id, len(self.sent_messages)))

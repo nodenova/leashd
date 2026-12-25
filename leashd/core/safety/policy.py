@@ -131,6 +131,7 @@ class PolicyEngine:
         guarded_loopback_ports: Iterable[int] = (),
     ) -> None:
         self.rules: list[PolicyRule] = []
+        self._claude_in_chrome_rules: list[tuple[int, PolicyRule]] = []
         self._trusted_ssh_hosts = frozenset(trusted_ssh_hosts)
         self._guarded_loopback_ports = frozenset(guarded_loopback_ports)
         self.settings: dict[str, Any] = {
@@ -144,6 +145,7 @@ class PolicyEngine:
         if policy_paths:
             for path in policy_paths:
                 self._load_policy(path)
+            self._hold_back_claude_in_chrome_rules()
             logger.info(
                 "policy_engine_initialized",
                 total_rules=len(self.rules),
@@ -194,6 +196,30 @@ class PolicyEngine:
             description=data.get("description"),
             risk_level=data.get("risk_level", "medium"),
         )
+
+    def _hold_back_claude_in_chrome_rules(self) -> None:
+        from leashd.plugins.builtin.browser_tools import is_claude_in_chrome_alias
+
+        held: list[tuple[int, PolicyRule]] = []
+        for position, rule in enumerate(self.rules):
+            if rule.tools and all(map(is_claude_in_chrome_alias, rule.tools)):
+                held.append((position, rule))
+        self._claude_in_chrome_rules = held
+        self.set_claude_in_chrome(False)
+
+    def set_claude_in_chrome(self, enabled: bool) -> None:
+        """Apply the Claude in Chrome tier rules, or leave those calls unmatched.
+
+        They belong to the ``auto`` browser backend. Under any other backend
+        leashd has no rules for these tools, so Claude's permission mode or
+        ``default_action`` decides them.
+        """
+        held = {rule.name for _, rule in self._claude_in_chrome_rules}
+        rules = [rule for rule in self.rules if rule.name not in held]
+        if enabled:
+            for position, rule in self._claude_in_chrome_rules:
+                rules.insert(position, rule)
+        self.rules = rules
 
     def set_trusted_ssh_hosts(self, hosts: Iterable[str]) -> None:
         self._trusted_ssh_hosts = frozenset(hosts)
@@ -337,6 +363,7 @@ class PolicyEngine:
             ask_texts = self._bash_match_texts(head)[1] if head else gate_texts
             command_texts = (allow_texts, gate_texts, ask_texts)
         names = {tool_name, normalize_tool_name(tool_name)}
+        names |= self._claude_in_chrome_names(tool_name, tool_input)
         for rule in (*self.rules, _TOOL_SEARCH_RULE):
             if self._rule_matches(rule, names, tool_name, tool_input, command_texts):
                 return Classification(
@@ -356,6 +383,16 @@ class PolicyEngine:
             risk_level="medium",
             description=f"Unmatched tool call: {tool_name}",
         )
+
+    @staticmethod
+    def _claude_in_chrome_names(tool_name: str, tool_input: dict[str, Any]) -> set[str]:
+        from leashd.plugins.builtin.browser_tools import (
+            classify_claude_in_chrome_call,
+            claude_in_chrome_alias,
+        )
+
+        tier = classify_claude_in_chrome_call(tool_name, tool_input)
+        return {claude_in_chrome_alias(tier)} if tier else set()
 
     def evaluate(self, classification: Classification) -> PolicyDecision:
         if classification.matched_rule:

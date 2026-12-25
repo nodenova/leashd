@@ -304,10 +304,11 @@ class TestSendMessage:
             call_count += 1
             if call_count == 2:
                 raise RuntimeError("network error on chunk 2")
+            return MagicMock(message_id=call_count)
 
         mock_app.bot.send_message.side_effect = send_side_effect
 
-        text = "a" * 5000  # will be split into 2 chunks
+        text = "a" * 5000
         await connector.send_message("123", text)  # should not raise
 
         assert call_count == 2
@@ -483,6 +484,14 @@ def _make_update(user_id=1, text="hello", chat_id=100):
     update.message.text = text
     update.message.chat_id = chat_id
     return update
+
+
+@pytest.fixture(autouse=True)
+def _tapped_menus_are_current(monkeypatch):
+    """Menu ownership is covered in test_telegram_multisession.py."""
+    monkeypatch.setattr(
+        TelegramConnector, "_menu_is_current", lambda _self, _query: True
+    )
 
 
 def _make_callback_update(data="approval:yes:abc-123"):
@@ -2677,6 +2686,27 @@ class TestScreenCallback:
 
         handler.assert_awaited_once_with("42", "screen", args, "99", [])
         connector.delete_message.assert_awaited_once_with("99", "555")
+
+
+class TestResumeCallback:
+    async def test_routes_the_picked_conversation_and_replaces_the_picker(
+        self, connector
+    ):
+        connector._app = _make_mock_app()
+        handler = AsyncMock(return_value="Resumed it")
+        connector.set_command_handler(handler)
+        uuid = "11111111-1111-4111-8111-111111111111"
+
+        update = _make_callback_update(f"/resume {uuid}")
+        update.callback_query.from_user = MagicMock(id=42)
+        update.callback_query.message = MagicMock(
+            spec=Message, chat_id=99, message_id=555
+        )
+
+        await connector._on_callback_query(update, MagicMock())
+
+        handler.assert_awaited_once_with("42", "resume", uuid, "99", [])
+        update.callback_query.edit_message_text.assert_awaited_once_with("Resumed it")
 
 
 class TestDirCallback:

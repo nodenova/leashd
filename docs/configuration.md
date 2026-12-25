@@ -103,7 +103,7 @@ Each layer overrides the one before it: `~/.leashd/config.yaml` → `.env` → e
 
 | Variable | Type | Default | Description |
 |---|---|---|---|
-| `LEASHD_BROWSER_BACKEND` | `Literal["playwright", "agent-browser"]` | `"agent-browser"` | Browser automation backend. `agent-browser` uses the agent-browser CLI skill; `playwright` runs Playwright MCP through `npx` and needs Node.js. |
+| `LEASHD_BROWSER_BACKEND` | `Literal["auto", "playwright", "agent-browser"]` | `"agent-browser"` | Browser automation backend. `auto` uses Claude in Chrome where the host supports it and agent-browser otherwise, see [Claude in Chrome](browser-testing.md#claude-in-chrome-auto-backend). `agent-browser` uses the agent-browser CLI skill; `playwright` runs Playwright MCP through `npx` and needs Node.js. |
 | `LEASHD_BROWSER_HEADLESS` | `bool` | `true` | Run the browser without a visible window. |
 | `LEASHD_BROWSER_AUTO_APPROVE` | `bool` | `true` | Approve agent-browser browsing (open, click, fill, eval, tabs…) in every conversation without asking. Cookies, auth, storage, state, clipboard, `connect` and installs still ask, and so does anything a browsing command pipes into. Turn off with `leashd browser auto-approve off`. |
 | `LEASHD_BROWSER_USER_DATA_DIR` | `str \| None` | `None` | Chrome user data directory for persistent `/web` sessions. `/task` always uses a temporary profile. |

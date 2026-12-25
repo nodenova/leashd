@@ -94,6 +94,35 @@ Alternatively, edit `.mcp.json` directly (not recommended — leashd won't track
 }
 ```
 
+## Claude in Chrome (`auto` backend)
+
+```bash
+leashd browser set-backend auto
+leashd browser show              # prints whether Claude in Chrome is connected
+```
+
+With `auto`, the agent works in your own Chrome through the Claude extension instead of opening a second browser window. agent-browser stays installed as the fallback.
+
+| Session | Browser |
+|---|---|
+| Chat, `/auto`, `/goal`, `/plan` | Claude in Chrome when supported and connected, otherwise agent-browser |
+| `/web` | Same, decided when the command starts; `/web --fresh` always uses agent-browser |
+| `/task` | Always agent-browser with a temporary profile; its panes are started with Claude in Chrome off |
+
+**Supported** means you have finished Claude Code's Chrome setup (`claude --chrome` once) and sign in with a claude.ai account. Claude Code refuses the feature for API keys, env tokens, Bedrock, Vertex and Foundry. **Connected** means the extension's native host is listening on this machine; a Chrome reachable only through Claude's cloud relay does not count.
+
+While Chrome is connected leashd refuses commands that open or drive agent-browser and tells the agent to use the Chrome tools. The check runs on every call, so agent-browser works again as soon as Chrome quits. Housekeeping such as `agent-browser close` is never refused. The refusal applies to panes started after you switched to `auto`, so send `/clear` in conversations that were already open. The same goes for the first chat after a `/task`, which keeps that task's browser until `/clear`.
+
+Claude in Chrome calls are tiered under `auto` (other backends leave them to Claude's permission mode):
+
+| Tier | Calls | Default policy |
+|---|---|---|
+| read-only | `read_page`, `find`, `get_page_text`, `read_console_messages`, `tabs_context_mcp`, screenshots, zoom, wait | allowed |
+| browsing | `navigate`, clicks, typing, scrolling, `form_input`, tabs, window size, GIFs | asks, unless `browser.auto_approve` is on (the default) |
+| privileged | `javascript_tool`, `read_network_requests`, `file_upload`, `upload_image`, choosing a browser, `navigate` to a non-web URL | always asks; "Approve all" covers that one tool |
+
+`browser_batch` takes the strictest tier it contains. `strict` asks for every call and `permissive` asks only for privileged ones. With `full_auto` the tiers are skipped like every other policy rule, but agent-browser is still refused.
+
 ## Browser Profiles
 
 By default, Playwright launches a temporary browser profile that's discarded after each session — no cookies, no saved logins, no local storage. With a **persistent browser profile**, login sessions and cookies survive across `/web` invocations, so the agent doesn't need to re-authenticate every time.

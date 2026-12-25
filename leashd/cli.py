@@ -16,6 +16,11 @@ if TYPE_CHECKING:
     from leashd.core.config import LeashdConfig
 
 from leashd.browser_profile import profile_in_use, prune_restore_state
+from leashd.claude_in_chrome import (
+    BACKEND_AUTO,
+    describe_claude_in_chrome,
+    uses_agent_browser,
+)
 from leashd.config_store import (
     add_approved_directory,
     clear_directory_setting,
@@ -319,6 +324,8 @@ def _handle_browser_show() -> None:
 
     backend = browser.get("backend", _config_default("browser_backend"))
     print(f"Browser backend: {backend}")
+    if backend == BACKEND_AUTO:
+        print(f"  Claude in Chrome: {describe_claude_in_chrome()}")
 
     headless = browser.get("headless", _config_default("browser_headless"))
     print(f"Headless: {'on' if headless else 'off'}")
@@ -592,7 +599,7 @@ def _handle_ssh_untrust(destination: str, port: int | None) -> None:
     print(f"✓ {target}: every command asks again")
 
 
-_VALID_BACKENDS = {"playwright", "agent-browser"}
+_VALID_BACKENDS = {"auto", "playwright", "agent-browser"}
 
 
 def _handle_browser_set_backend(backend: str) -> None:
@@ -624,12 +631,14 @@ def _handle_browser_set_backend(backend: str) -> None:
     save_global_config(data)
     inject_global_config_as_env(force=True)
 
-    if backend == "agent-browser":
+    if uses_agent_browser(backend):
         from leashd.skills import ensure_agent_browser_skill
 
         ensure_agent_browser_skill()
         print(f"\u2713 Browser backend set to {backend}")
         print("  agent-browser skill installed; Playwright MCP will be disabled.")
+        if backend == BACKEND_AUTO:
+            print(f"  Claude in Chrome: {describe_claude_in_chrome()}")
     else:
         from leashd.skills import remove_agent_browser_skill
 
@@ -1176,7 +1185,7 @@ def _close_browser(config: LeashdConfig) -> int:
     teardown — without this a headed Chrome outlives the clean and its tabs come
     back on the next launch. Returns the number of restore-state files removed.
     """
-    if config.browser_backend != "agent-browser":
+    if not uses_agent_browser(config.browser_backend):
         return 0
     with contextlib.suppress(Exception):
         subprocess.run(
@@ -1908,7 +1917,7 @@ def main() -> None:
     browser_backend = browser_sub.add_parser(
         "set-backend", help="Set browser automation backend"
     )
-    browser_backend.add_argument("backend", choices=["playwright", "agent-browser"])
+    browser_backend.add_argument("backend", choices=sorted(_VALID_BACKENDS))
     browser_auto_approve = browser_sub.add_parser(
         "auto-approve",
         help="Show or toggle approving agent-browser browsing in every conversation",

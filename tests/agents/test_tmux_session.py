@@ -128,6 +128,7 @@ class _StubGatekeeper:
         task_run_id=None,
         call_id=None,
         policies=True,
+        claude_in_chrome=False,
     ):
         self.calls.append((tool_name, tool_input, session_id, chat_id, session_mode))
         self.call_ids.append(call_id)
@@ -3234,6 +3235,7 @@ class _StubFloorGatekeeper:
         task_run_id=None,
         call_id=None,
         policies=True,
+        claude_in_chrome=False,
     ):
         self.check_calls.append((tool_name, session_mode))
         self.policies.append(policies)
@@ -3252,6 +3254,7 @@ class _StubFloorGatekeeper:
         native_ask_rules=None,
         call_id=None,
         policies=True,
+        claude_in_chrome=False,
     ):
         self.floor_calls.append((tool_name, session_mode))
         self.policies.append(policies)
