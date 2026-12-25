@@ -69,21 +69,25 @@ class Session(BaseModel):
     chat_id: str
     working_directory: str
     agent_resume_token: str | None = None
+    resumable_token: str | None = None
     created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
     last_used: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
     total_cost: float = 0.0
     message_count: int = 0
-    mode: Literal["default", "plan", "auto", "test", "merge"] = "default"
+    mode: SessionMode = "default"
     mode_instruction: str | None = None
     is_active: bool = True
     workspace_name: str | None = None
     title: str | None = None
+    effort: str | None = None
     workspace_directories: list[str] = Field(default_factory=list)
 ```
 
-`agent_resume_token` stores Claude Code's session ID for multi-turn continuity. When cleared (via `/clear` or clean proceed), the next agent execution starts a fresh conversation.
+`agent_resume_token` stores Claude Code's session ID for multi-turn continuity. When cleared (via `/clear` or clean proceed), the next agent execution starts a fresh conversation. `resumable_token` keeps the dropped one so `/resume` can bring it back.
 
 `title` is the conversation's name shown by `/session` and the Telegram notices. It starts as the first line of the first message, is replaced by Claude Code's own session title once it writes one, and is cleared by `/clear`.
+
+`effort` is the level chosen with `/effort` in chat. Unset, the configured level applies.
 
 ## `MemorySessionStore`
 
@@ -112,13 +116,19 @@ erDiagram
         TEXT session_id
         TEXT working_directory
         TEXT agent_resume_token
+        TEXT resumable_token
         TEXT created_at
         TEXT last_used
         REAL total_cost
         INTEGER message_count
         INTEGER is_active
         TEXT workspace_name
+        TEXT mode
+        TEXT mode_instruction
+        TEXT task_run_id
         TEXT title
+        INTEGER is_foreground
+        TEXT effort
     }
 
     messages {

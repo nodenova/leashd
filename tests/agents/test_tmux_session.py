@@ -7645,7 +7645,7 @@ async def test_bridge_native_dialog_drives_chosen_row(cfg, no_real_sleep):
     cs.attach(object(), _FakePane([_WEBFETCH_SCREEN]))
 
     class _StubInteractions:
-        async def handle_question(self, chat_id, tool_input, *, user_id, session_id):
+        async def handle_question(self, chat_id, tool_input, **_k):
             # Simulate the user tapping the second option in Telegram.
             return PermissionAllow(
                 updated_input={
@@ -8296,7 +8296,7 @@ async def test_bridge_native_dialog_session_scoped_confirm_navigates_and_uses_s(
     )
 
     class _StubInteractions:
-        async def handle_question(self, chat_id, tool_input, *, user_id, session_id):
+        async def handle_question(self, chat_id, tool_input, **_k):
             return PermissionAllow(
                 updated_input={
                     **tool_input,
@@ -8319,6 +8319,119 @@ async def test_bridge_native_dialog_session_scoped_confirm_navigates_and_uses_s(
     assert cs._pane.sent.count(("s", True)) == 1
     assert ("2", True) not in cs._pane.sent
     assert ("Enter", False) not in cs._pane.sent
+
+
+_PROSE_ABOVE_PICKER = (
+    "  Over to you. A few things you might decide:\n"
+    "\n"
+    "  1. **Length** — it's ~480 words.\n"
+    "  2. **Naming the models** — your call.\n"
+    "  3. **Your voice pass** — the draft needs your phrasing.\n"
+    "\n"
+)
+
+_PICKER_LABELS_2_1_352 = [
+    "Default (recommended)  Opus 5.5 · For complex work and everyday tasks",
+    "Opus 5.5               For complex work and everyday tasks",
+    "Fable 5.2              For your toughest challenges",
+    "Sonnet 5.5             Most efficient for simpler tasks",
+    "Haiku 5.5              Fastest for quick answers",
+    "Opus 4.8 ✔             For complex work and everyday tasks",
+]
+
+
+def _picker_2_1_352(hl: int | None) -> str:
+    rows = "\n".join(
+        f"  {'❯' if i == hl else ' '} {i + 1}.  {label}"
+        for i, label in enumerate(_PICKER_LABELS_2_1_352)
+    )
+    more = f"  {'❯' if hl is None else ' '} ▸   More models"
+    hint = (
+        "  ↑/↓ to navigate · enter to expand · esc to cancel"
+        if hl is None
+        else "  ↑/↓ to navigate · s to use this session only · enter to save"
+        " · esc to cancel"
+    )
+    return (
+        _PROSE_ABOVE_PICKER
+        + "▔" * 16
+        + "\n  Select model\n\n"
+        + rows
+        + "\n"
+        + more
+        + "\n\n  ◐ Medium effort ←/→ to adjust\n\n"
+        + hint
+        + "\n"
+    )
+
+
+async def test_navigate_dialog_highlight_ignores_numbered_prose_above_picker(
+    cfg, no_real_sleep
+):
+    tsm = TmuxSessionManager(cfg)
+    cs = _session(tsm)
+    cs.attach(
+        object(),
+        _FakePane([_picker_2_1_352(hl) for hl in (5, 4, 3, 2, 1, 0)]),
+    )
+
+    on_target = await TmuxSessionManager._navigate_dialog_highlight(cs, 0)
+
+    assert on_target is True
+    assert cs._pane.sent.count(("Up", False)) == 5
+
+
+async def test_bridge_session_scoped_miss_never_presses_enter(cfg, no_real_sleep):
+    from leashd.agents.runtimes.tmux_session import NativeDialogMatch
+    from leashd.agents.types import PermissionAllow
+
+    tsm = TmuxSessionManager(cfg)
+    cs = _session(tsm)
+    off_target = _picker_2_1_352(None)
+    cs.attach(object(), _FakePane([_picker_2_1_352(5), off_target]))
+
+    class _StubInteractions:
+        async def handle_question(self, chat_id, tool_input, **_k):
+            return PermissionAllow(
+                updated_input={
+                    **tool_input,
+                    "answers": {
+                        tool_input["questions"][0]["question"]: (
+                            _PICKER_LABELS_2_1_352[0]
+                        )
+                    },
+                }
+            )
+
+    tsm._interactions = _StubInteractions()  # type: ignore[assignment]
+    match = NativeDialogMatch(
+        name="generic_native_dialog",
+        question="Select model",
+        header="Claude",
+        options=[{"label": label} for label in _PICKER_LABELS_2_1_352],
+        fingerprint="model-picker-2.1.352",
+        selected_row_index=5,
+    )
+
+    await tsm._bridge_native_dialog(cs, match)
+
+    assert ("Enter", False) not in cs._pane.sent
+    assert ("s", True) not in cs._pane.sent
+    assert ("Escape", False) in cs._pane.sent
+
+
+def test_selector_footer_at_bottom_reads_expanded_model_list():
+    from leashd.agents.runtimes.tmux_session import _selector_footer_at_bottom
+
+    expanded = (
+        "    13. Opus 4.6               For complex work and everyday tasks\n"
+        "    14. Sonnet 4.6             Most efficient for simpler tasks\n"
+        "  ↑/↓ to navigate · enter to collapse · esc to cancel\n\n"
+    )
+    assert _selector_footer_at_bottom(expanded)
+    assert not _selector_footer_at_bottom(
+        "  press esc to cancel the run\n❯\n  ⏵⏵ auto mode on (shift+tab to cycle)\n"
+    )
 
 
 async def test_submit_single_enter_when_command_opens_dialog(
@@ -8558,7 +8671,7 @@ async def test_bridge_native_dialog_represses_confirm_until_closed(cfg, no_real_
     )
 
     class _StubInteractions:
-        async def handle_question(self, chat_id, tool_input, *, user_id, session_id):
+        async def handle_question(self, chat_id, tool_input, **_k):
             return PermissionAllow(
                 updated_input={
                     **tool_input,
@@ -8600,7 +8713,7 @@ async def test_bridge_native_dialog_escapes_when_confirm_never_lands(
     cs.attach(object(), _FakePane([_picker_screen(2)]))
 
     class _StubInteractions:
-        async def handle_question(self, chat_id, tool_input, *, user_id, session_id):
+        async def handle_question(self, chat_id, tool_input, **_k):
             return PermissionAllow(
                 updated_input={
                     **tool_input,
@@ -8656,7 +8769,7 @@ def _answering_interactions(answer):
     from leashd.agents.types import PermissionAllow
 
     class _StubInteractions:
-        async def handle_question(self, chat_id, tool_input, *, user_id, session_id):
+        async def handle_question(self, chat_id, tool_input, **_k):
             return PermissionAllow(
                 updated_input={
                     **tool_input,
@@ -9007,7 +9120,7 @@ async def test_bridge_native_dialog_accepts_cache_switch_confirm(cfg, no_real_sl
     )
 
     class _StubInteractions:
-        async def handle_question(self, chat_id, tool_input, *, user_id, session_id):
+        async def handle_question(self, chat_id, tool_input, **_k):
             return PermissionAllow(
                 updated_input={
                     **tool_input,
@@ -9865,7 +9978,7 @@ def _tap(label):
     from leashd.agents.types import PermissionAllow
 
     class _StubInteractions:
-        async def handle_question(self, chat_id, tool_input, *, user_id, session_id):
+        async def handle_question(self, chat_id, tool_input, **_k):
             question = tool_input["questions"][0]["question"]
             return PermissionAllow(
                 updated_input={**tool_input, "answers": {question: label}}
@@ -9930,6 +10043,275 @@ async def test_bridge_slider_confirms_with_enter_when_there_is_no_session_choice
     assert cs._pane.sent == [("Right", False), ("Enter", False)]
 
 
+_EFFORT_LEVELS_2_1_353 = ["low", "medium", "high", "xhigh", "max"]
+_EFFORT_LABELS_ROW_2_1_353 = (
+    " " * _EFFORT_SCALE_COL
+    + "low     medium     high     xhigh      max      tab to toggle"
+)
+_EFFORT_HINT_2_1_353 = (
+    "  ←/→ to adjust · s to use this session only · enter to save · esc to cancel"
+)
+
+
+def _effort_slider_2_1_353(level: str, *, hint: str = _EFFORT_HINT_2_1_353) -> str:
+    """claude 2.1.353's ``/effort`` panel: an Ultracode toggle beside the
+    track and its hint beside the labels, captured from a live pane."""
+    import re
+
+    label = re.search(rf"(?<!\S){level}(?!\S)", _EFFORT_LABELS_ROW_2_1_353)
+    assert label is not None
+    marker = label.start() + (len(level) - 1) // 2
+    track = "".join(
+        "▲" if col == marker else "─"
+        for col in range(_EFFORT_SCALE_COL, _EFFORT_SCALE_COL + 42)
+    )
+    return "\n".join(
+        [
+            "▔" * 160,
+            "  Effort",
+            "",
+            " " * _EFFORT_SCALE_COL + "Faster" + " " * 29 + "Smarter",
+            " " * _EFFORT_SCALE_COL + track + "      Ultracode  off",
+            _EFFORT_LABELS_ROW_2_1_353,
+            "",
+            " " * 56 + "~0.7x the estimated cost of medium (the default)",
+            "",
+            "",
+            hint,
+        ]
+    )
+
+
+@pytest.mark.parametrize("level", _EFFORT_LEVELS_2_1_353)
+def test_2_1_353_slider_reads_its_levels_and_not_its_toggle(level):
+    from leashd.agents.runtimes.tmux_session import _detect_native_dialog, _read_slider
+
+    slider = _read_slider(_effort_slider_2_1_353(level))
+    assert slider is not None
+    assert slider.labels == _EFFORT_LEVELS_2_1_353
+    assert slider.position == _EFFORT_LEVELS_2_1_353.index(level)
+    assert slider.title == "Effort"
+    match = _detect_native_dialog(_effort_slider_2_1_353(level))
+    assert match is not None
+    assert match.question == "Effort (this session only)"
+
+
+def test_prose_with_a_marker_glyph_is_not_a_slider_track():
+    from leashd.agents.runtimes.tmux_session import _read_slider
+
+    screen = _effort_slider_2_1_353("high").replace(
+        " " * _EFFORT_SCALE_COL + "─" * 20 + "▲",
+        " " * _EFFORT_SCALE_COL + "prices ▲ up 3%" + "─" * 7,
+    )
+    assert _read_slider(screen) is None
+
+
+async def test_bridge_2_1_353_slider_keeps_the_level_to_the_session(cfg, no_real_sleep):
+    """2.1.353 words the session choice "s to use this session only". Read as
+    no session choice, the bridge pressed Enter, which saves the level as the
+    default in the user's own settings.json."""
+    from leashd.agents.runtimes.tmux_session import (
+        TmuxSessionManager,
+        _detect_native_dialog,
+    )
+
+    tsm = TmuxSessionManager(cfg)
+    cs = _session(tsm)
+    cs.attach(
+        object(),
+        _FakePane(
+            [
+                _effort_slider_2_1_353("medium"),
+                _effort_slider_2_1_353("medium"),
+                _effort_slider_2_1_353("high"),
+                _idle_composer_under(
+                    "  ⎿  Set effort level to high (this session only)"
+                ),
+            ]
+        ),
+    )
+    tsm._interactions = _tap("high")  # type: ignore[assignment]
+    match = _detect_native_dialog(_effort_slider_2_1_353("medium"))
+    assert match is not None
+
+    await tsm._bridge_native_dialog(cs, match)
+
+    assert cs._pane.sent == [("Right", False), ("s", True)]
+
+
+def _effort_drive_session(tsm, screens, monkeypatch):
+    cs = _session(tsm)
+    cs.attach(object(), _FakePane(screens))
+    typed: list[str] = []
+
+    async def submit(text, **kwargs):
+        typed.append(text)
+        return True
+
+    monkeypatch.setattr(cs, "submit", submit)
+    return cs, typed
+
+
+async def test_set_effort_moves_the_slider_and_keeps_it_to_the_session(
+    cfg, no_real_sleep, monkeypatch
+):
+    from leashd.agents.runtimes.tmux_session import TmuxSessionManager
+
+    tsm = TmuxSessionManager(cfg)
+    cs, typed = _effort_drive_session(
+        tsm,
+        [
+            _effort_slider_2_1_353("low"),
+            _effort_slider_2_1_353("low"),
+            _effort_slider_2_1_353("medium"),
+            _effort_slider_2_1_353("high"),
+            _idle_composer_under("  ⎿  Set effort level to high (this session only)"),
+        ],
+        monkeypatch,
+    )
+
+    drive = await tsm.set_effort(cs, "high")
+
+    assert typed == ["/effort"]
+    assert cs.last_effort == "high"
+    assert drive.outcome == "applied"
+    assert drive.labels == tuple(_EFFORT_LEVELS_2_1_353)
+    assert cs._pane.sent == [("Right", False), ("Right", False), ("s", True)]
+    assert cs.effort_drive_active is False
+
+
+async def test_set_effort_confirms_from_the_status_line(
+    cfg, no_real_sleep, monkeypatch
+):
+    from leashd.agents.runtimes.tmux_session import TmuxSessionManager
+
+    tsm = TmuxSessionManager(cfg)
+    cs, _ = _effort_drive_session(
+        tsm,
+        [
+            _effort_slider_2_1_353("max"),
+            _effort_slider_2_1_353("max"),
+            _idle_composer_under("⏺ done"),
+        ],
+        monkeypatch,
+    )
+    cs.last_effort = "low"
+    press = cs._pane.send_keys
+
+    def press_and_redraw_status_line(keys, enter=False, literal=True):
+        press(keys, enter=enter, literal=literal)
+        if keys == "s":
+            cs.last_effort = "max"
+
+    cs._pane.send_keys = press_and_redraw_status_line
+
+    drive = await tsm.set_effort(cs, "max")
+
+    assert drive.outcome == "applied"
+    assert cs._pane.sent == [("s", True)]
+
+
+async def test_set_effort_cancels_a_level_the_slider_does_not_offer(
+    cfg, no_real_sleep, monkeypatch
+):
+    from leashd.agents.runtimes.tmux_session import TmuxSessionManager
+
+    tsm = TmuxSessionManager(cfg)
+    cs, _ = _effort_drive_session(
+        tsm,
+        [
+            _effort_slider_2_1_353("medium"),
+            _effort_slider_2_1_353("medium"),
+            _idle_composer_under("⏺ done"),
+        ],
+        monkeypatch,
+    )
+
+    drive = await tsm.set_effort(cs, "ultra")
+
+    assert drive.outcome == "unavailable"
+    assert drive.labels == tuple(_EFFORT_LEVELS_2_1_353)
+    assert cs._pane.sent == [("Escape", False)]
+
+
+async def test_set_effort_never_saves_when_only_enter_would_commit(
+    cfg, no_real_sleep, monkeypatch
+):
+    from leashd.agents.runtimes.tmux_session import TmuxSessionManager
+
+    tsm = TmuxSessionManager(cfg)
+    hint = "  ←/→ to adjust · Enter to confirm · Esc to cancel"
+    cs, _ = _effort_drive_session(
+        tsm,
+        [
+            _effort_slider_2_1_353("high", hint=hint),
+            _effort_slider_2_1_353("high", hint=hint),
+            _effort_slider_2_1_353("high", hint=hint),
+            _idle_composer_under("⏺ done"),
+        ],
+        monkeypatch,
+    )
+
+    drive = await tsm.set_effort(cs, "high")
+
+    assert drive.outcome == "no_session_scope"
+    assert cs._pane.sent == [("Escape", False)]
+
+
+async def test_set_effort_escapes_whatever_opened_instead_of_the_slider(
+    cfg, no_real_sleep, monkeypatch
+):
+    import leashd.agents.runtimes.tmux_session as ts
+
+    monkeypatch.setattr(ts, "_EFFORT_DRIVE_OPEN_TIMEOUT_S", 0.0)
+    tsm = ts.TmuxSessionManager(cfg)
+    cs, _ = _effort_drive_session(tsm, ["  Some panel\n  esc to close"], monkeypatch)
+
+    drive = await tsm.set_effort(cs, "high")
+
+    assert drive.outcome == "not_opened"
+    assert cs._pane.sent == [("Escape", False)]
+
+
+async def test_set_effort_reports_a_slider_that_never_opened(
+    cfg, no_real_sleep, monkeypatch
+):
+    import leashd.agents.runtimes.tmux_session as ts
+
+    monkeypatch.setattr(ts, "_EFFORT_DRIVE_OPEN_TIMEOUT_S", 0.0)
+    tsm = ts.TmuxSessionManager(cfg)
+    cs, _ = _effort_drive_session(tsm, [_idle_composer_under("⏺ done")], monkeypatch)
+
+    drive = await tsm.set_effort(cs, "high")
+
+    assert drive.outcome == "not_opened"
+    assert cs._pane.sent == []
+    assert cs.effort_drive_active is False
+
+
+async def test_set_effort_reports_a_commit_claude_never_confirmed(
+    cfg, no_real_sleep, monkeypatch
+):
+    import leashd.agents.runtimes.tmux_session as ts
+
+    monkeypatch.setattr(ts, "_EFFORT_DRIVE_CONFIRM_TIMEOUT_S", 0.0)
+    tsm = ts.TmuxSessionManager(cfg)
+    cs, _ = _effort_drive_session(
+        tsm,
+        [
+            _effort_slider_2_1_353("high"),
+            _effort_slider_2_1_353("high"),
+            _idle_composer_under("⏺ done"),
+        ],
+        monkeypatch,
+    )
+
+    drive = await tsm.set_effort(cs, "high")
+
+    assert drive.outcome == "unconfirmed"
+    assert cs._pane.sent == [("s", True)]
+
+
 async def test_bridge_slider_presses_nothing_once_the_slider_is_gone(
     cfg, no_real_sleep
 ):
@@ -9992,7 +10374,7 @@ async def test_bridge_cursor_dialog_arrows_and_presses_enter(cfg, no_real_sleep)
     )
 
     class _StubInteractions:
-        async def handle_question(self, chat_id, tool_input, *, user_id, session_id):
+        async def handle_question(self, chat_id, tool_input, **_k):
             return PermissionAllow(
                 updated_input={
                     **tool_input,
@@ -10038,7 +10420,7 @@ async def test_bridge_cursor_dialog_fails_closed_when_row_never_reached(
     cs.attach(object(), _FakePane([_chrome_screen(0)]))
 
     class _StubInteractions:
-        async def handle_question(self, chat_id, tool_input, *, user_id, session_id):
+        async def handle_question(self, chat_id, tool_input, **_k):
             return PermissionAllow(
                 updated_input={
                     **tool_input,
@@ -10100,7 +10482,7 @@ async def test_bridge_cursor_dialog_never_repeats_the_action(cfg, no_real_sleep)
     )
 
     class _StubInteractions:
-        async def handle_question(self, chat_id, tool_input, *, user_id, session_id):
+        async def handle_question(self, chat_id, tool_input, **_k):
             return PermissionAllow(
                 updated_input={
                     **tool_input,
@@ -11252,3 +11634,187 @@ def test_escape_is_never_sent_to_the_folder_trust_gate(cfg):
     pane._screens = [_paused_picker(1)]
     assert tsm.press_pane_escape(cs, source="chat") is True
     assert pane.sent == [("Escape", False)]
+
+
+def _paused_dialog():
+    return """\
+❯ Research why the small models fail
+─────────────────────────────────────────────────────────────────────────────
+  Session paused
+
+  Opus 5.6's safeguards flagged this session. Edit and retry, or continue with
+  Opus 5.5. Send feedback with /feedback or learn more
+
+  Details: `[frontier_llm]`
+
+  ❯ 1. Switch to Opus 5.5
+    2. Edit prompt and retry with Opus 5.6
+
+  enter to confirm · esc to cancel"""
+
+
+def _composer_holding(text, *, above="", running=False):
+    footer = "  ⏵⏵ auto mode on (shift+tab to cycle)"
+    rule = "─" * 77
+    return (
+        f"{above}\n{rule}\n❯ {text}\n{rule}\n{footer}"
+        f"{' · esc to interrupt' if running else ''}"
+    )
+
+
+def test_the_safeguards_dialog_is_bridged_with_its_reason():
+    match = _detect_native_dialog(_paused_dialog())
+
+    assert match is not None
+    assert match.name == "safeguards_dialog"
+    assert [o["label"] for o in match.options] == [
+        "Switch to Opus 5.5",
+        "Edit prompt and retry with Opus 5.6",
+    ]
+    assert match.question.startswith(
+        "Opus 5.6's safeguards flagged this conversation (frontier_llm)"
+    )
+
+
+def test_a_dialog_quoted_above_a_composer_is_transcript():
+    assert _detect_native_dialog(_composer_holding("", above=_paused_dialog())) is None
+
+
+class _PausedPane:
+    """Takes the dialog's digit and gives the flagged prompt back, as claude does."""
+
+    def __init__(self, *, submits=True):
+        self.screen = _paused_dialog()
+        self.keys = []
+        self.submitted = []
+        self._submits = submits
+
+    def capture(self):
+        return self.screen
+
+    def send_keys(self, keys, *, literal):
+        self.keys.append(keys)
+        if keys == "1":
+            self.screen = _composer_holding("", running=True)
+        elif keys == "2":
+            self.screen = _composer_holding("Research why\n  the small models fail")
+        elif keys == "C-u":
+            head, _, last = self.screen.partition("❯ ")[2].partition("\n  the")
+            self.screen = _composer_holding(head if last else "")
+
+    async def submit(self, text, **_kwargs):
+        self.submitted.append(text)
+        return self._submits
+
+
+async def _answer_paused_dialog(cfg, monkeypatch, answer, *, submits=True):
+    from leashd.agents.types import PermissionAllow, PermissionDeny
+
+    tsm = TmuxSessionManager(cfg)
+    cs = _session(tsm)
+    pane = _PausedPane(submits=submits)
+    monkeypatch.setattr(cs, "capture", pane.capture)
+    monkeypatch.setattr(cs, "send_keys", pane.send_keys)
+    monkeypatch.setattr(cs, "submit", pane.submit)
+    turn = cs.begin_turn(on_text_chunk=None, on_tool_activity=None)
+
+    class _Answers:
+        async def handle_question(self, _chat, tool_input, *, native_dialog, **_k):
+            assert native_dialog is True
+            if answer is None:
+                return PermissionDeny(message="No answer received")
+            question = tool_input["questions"][0]["question"]
+            return PermissionAllow(updated_input={"answers": {question: answer}})
+
+    tsm._interactions = _Answers()
+    await tsm._bridge_native_dialog(cs, _detect_native_dialog(pane.screen))
+    assert cs.safeguards_drive_active is False
+    return pane, turn
+
+
+async def test_switching_model_presses_only_the_digit(cfg, no_real_sleep, monkeypatch):
+    pane, turn = await _answer_paused_dialog(cfg, monkeypatch, "Switch to Opus 5.5")
+
+    assert pane.keys == ["1"]
+    assert not turn.stop_event.is_set()
+
+
+@pytest.mark.parametrize("answer", ["Edit prompt and retry with Opus 5.6", None])
+async def test_editing_never_resends_the_flagged_prompt(
+    cfg, no_real_sleep, monkeypatch, answer
+):
+    pane, turn = await _answer_paused_dialog(cfg, monkeypatch, answer)
+
+    assert pane.keys[0] == "2"
+    assert "Enter" not in pane.keys
+    assert "small models" not in pane.screen
+    assert "Research why" not in pane.screen
+    assert pane.submitted == []
+    assert turn.stop_event.is_set()
+    assert "Send an edited version" in turn.closing_note
+
+
+async def test_an_edited_message_carries_the_same_turn_on(
+    cfg, no_real_sleep, monkeypatch
+):
+    pane, turn = await _answer_paused_dialog(cfg, monkeypatch, "Summarise the folder")
+
+    assert pane.submitted == ["Summarise the folder"]
+    assert "Research why" not in pane.screen
+    assert turn.pending_followups == 0
+    assert not turn.stop_event.is_set()
+
+
+async def test_an_edited_message_that_never_lands_ends_the_turn(
+    cfg, no_real_sleep, monkeypatch
+):
+    _, turn = await _answer_paused_dialog(
+        cfg, monkeypatch, "Summarise the folder", submits=False
+    )
+
+    assert turn.stop_event.is_set()
+
+
+_QUESTION_2_1_357 = """\
+⏺ Earlier I listed:
+  3. something in the reply
+─────────────────────────────────────────────────────────────────────────────
+  Ask  Round type ✔   Depth   Submit
+
+  How far should it go?
+  ❯ 1. Pick one (Recommended)
+       One architecture.
+    2. Ranked shortlist
+    3. Type something else
+
+  ↑/↓ to navigate · ←/→ to switch · enter to select · esc to cancel"""
+
+_REVIEW_2_1_357 = """\
+─────────────────────────────────────────────────────────────────────────────
+  Ask  Round type ✔   Depth ✔   Submit
+
+  Round type:  Both
+  Depth:       Pick one
+
+  ❯ 1. Submit answers
+    2. Cancel
+
+  ↑/↓ to navigate · ←/→ to switch · enter to select · esc to cancel"""
+
+
+def test_a_2_1_357_question_page_is_recognised(cfg):
+    cs = _session(TmuxSessionManager(cfg))
+
+    assert cs.question_selector_present(_QUESTION_2_1_357)
+    assert not cs.submit_review_present(_QUESTION_2_1_357)
+    assert _detect_native_dialog(_QUESTION_2_1_357) is None
+    assert cs._cursor_position(_QUESTION_2_1_357) == 1
+    assert not any("reply" in row for row in cs._dialog_block(_QUESTION_2_1_357))
+
+
+def test_a_2_1_357_review_page_is_not_another_question(cfg):
+    cs = _session(TmuxSessionManager(cfg))
+
+    assert cs.submit_review_present(_REVIEW_2_1_357)
+    assert not cs.question_selector_present(_REVIEW_2_1_357)
+    assert _detect_native_dialog(_REVIEW_2_1_357) is None

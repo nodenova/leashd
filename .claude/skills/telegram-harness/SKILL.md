@@ -90,7 +90,15 @@ single capture of that pane looks idle; only the screen changing says it is work
 conversation on screen before every scenario, so each one runs the way a session with subagents alive does:
 the "background agents are still working" line and the hand-back replies land in the middle of whatever the
 scenario checks. Restart the harness between batches, or agents pile up and their replies arrive in later
-scenarios. `s31` covers the line itself.
+scenarios. `s31` covers the line itself. A higher number starts that many agents, which also grows the list
+Claude draws under its footer.
+
+`s37` sends messages while three agents and a background shell run. It needs both: the shell takes
+`(shift+tab to cycle)` off the footer and the agents push the mode line up, and either one alone passed
+on the code that dropped the user's message.
+
+`SAFEGUARDS_PROMPT` (read by `multisession_suite.py`) is a prompt the current model's safeguards flag. `s36`
+needs it to raise Claude's real "Session paused" dialog and is skipped without it.
 
 `EDIT_DELAY_MS` (`0`) makes the fake Bot API sleep before answering every `editMessageText`,
 modelling a slow or rate-limited Telegram. It is the lever for **races between a turn landing

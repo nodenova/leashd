@@ -39,6 +39,7 @@ from leashd.agents.runtimes._helpers import (
 )
 from leashd.agents.runtimes.tmux_session import (
     PANE_GONE,
+    EffortDrive,
     PolicyBlock,
     get_or_create_tmux_session_manager,
     screen_choices_id,
@@ -110,18 +111,57 @@ NATIVE_COMMAND_RENDER_POLL = 0.4
 NATIVE_COMMAND_RENDER_TIMEOUT = 4.0
 NATIVE_COMMAND_IDLE_TIMEOUT = 6.0
 PANE_SNAPSHOT_MAX_LINES = 40
-EFFORT_SCOPE_NOTE = (
-    "\n\nℹ️ A level set here lasts for this session only. leashd starts every "
-    "new session at its configured effort: see `leashd effort show`, change it "
-    "with `leashd effort set <level>`."
-)
+EFFORT_DRIVE_WAIT_TIMEOUT = 20.0
+EFFORT_DRIVE_WAIT_POLL = 0.2
+
+
+SIDEBAR_PLAN_HEADER = "📋 Plan (shown in Claude's sidebar):"
+SIDEBAR_DIVIDER = "│"
+SIDEBAR_MIN_COLUMN = 20
+SIDEBAR_MIN_ROWS = 5
+SIDEBAR_ROW_SHARE = 0.8
+_BOX_JUNCTIONS = frozenset("┼┬┴├┤┌┐└┘╪╫╬")
+
+
+def _is_full_width_rule(line: str) -> bool:
+    stripped = line.strip()
+    return len(stripped) >= SIDEBAR_MIN_COLUMN and set(stripped) == {"─"}
+
+
+def _sidebar_column(rows: list[str]) -> int | None:
+    counts: dict[int, int] = {}
+    for row in rows:
+        for column, char in enumerate(row):
+            if char == SIDEBAR_DIVIDER and column >= SIDEBAR_MIN_COLUMN:
+                counts[column] = counts.get(column, 0) + 1
+    if not counts:
+        return None
+    column, hits = max(counts.items(), key=lambda item: item[1])
+    if hits < max(SIDEBAR_MIN_ROWS, SIDEBAR_ROW_SHARE * len(rows)):
+        return None
+    if any(len(row) > column and row[column] in _BOX_JUNCTIONS for row in rows):
+        return None
+    return column
+
+
+def _without_sidebar(screen: str) -> str:
+    lines = screen.splitlines()
+    split_end = next(
+        (i for i, line in enumerate(lines) if _is_full_width_rule(line)), len(lines)
+    )
+    split_rows = lines[:split_end]
+    column = _sidebar_column(split_rows)
+    if column is None:
+        return screen
+    main_column = [row[:column].rstrip() for row in split_rows]
+    return "\n".join(main_column + lines[split_end:])
 
 
 def _format_pane_snapshot(
     screen: str, *, max_lines: int = PANE_SNAPSHOT_MAX_LINES
 ) -> str:
     lines: list[str] = []
-    for raw in screen.splitlines():
+    for raw in _without_sidebar(screen).splitlines():
         ln = raw.rstrip()
         if not ln and lines and not lines[-1]:
             continue
@@ -274,6 +314,23 @@ async def _reply_content(
     turn: TmuxTurn,
     on_text_chunk: Callable[[str], Coroutine[Any, Any, None]] | None,
 ) -> str:
+    plan = _sidebar_plan_block(turn.sidebar_plan_path)
+    if plan is not None:
+        if on_text_chunk is not None:
+            await safe_callback(
+                on_text_chunk,
+                f"\n\n{plan}" if turn.text_parts else plan,
+                log_event="tmux_sidebar_plan_notice_failed",
+            )
+        turn.text_parts.append(plan)
+    if turn.closing_note is not None:
+        if on_text_chunk is not None:
+            await safe_callback(
+                on_text_chunk,
+                f"\n\n{turn.closing_note}" if turn.text_parts else turn.closing_note,
+                log_event="tmux_closing_note_failed",
+            )
+        turn.text_parts.append(turn.closing_note)
     content = turn.assembled_text or "(no text in turn — see the terminal)"
     hint = api_error_hint(turn.api_error)
     if hint is None:
@@ -285,6 +342,20 @@ async def _reply_content(
             log_event="tmux_api_error_notice_failed",
         )
     return f"{content}\n\n{hint}"
+
+
+def _sidebar_plan_block(path: str | None) -> str | None:
+    if path is None:
+        return None
+    try:
+        plan = Path(path).read_text(encoding="utf-8").strip()
+    except OSError as exc:
+        logger.warning("tmux_sidebar_plan_unreadable", path=path, error=str(exc))
+        return None
+    if not plan:
+        return None
+    logger.info("tmux_sidebar_plan_forwarded", path=path, plan_length=len(plan))
+    return f"{SIDEBAR_PLAN_HEADER}\n\n{plan}"
 
 
 def _policy_block_note(block: PolicyBlock) -> str:
@@ -605,6 +676,7 @@ class TmuxAgent(BaseAgent):
             )
 
         cs, spawned, resume_uuid = await self._ensure_session_pane(session, settings)
+        await self._await_pane_drive(cs)
         reuse_preamble: str | None = None
         if not spawned:
             # Long-lived pane: refresh per-turn session context so the plan
@@ -755,7 +827,7 @@ class TmuxAgent(BaseAgent):
                     log_event="tmux_policy_block_notice_failed",
                 )
 
-        if resume_uuid and turn.num_turns == 0:
+        if resume_uuid and turn.num_turns == 0 and turn.closing_note is None:
             logger.info("tmux_resume_zero_turns", session_id=session.session_id)
             session.agent_resume_token = None
         elif cs.claude_uuid:
@@ -1175,6 +1247,7 @@ class TmuxAgent(BaseAgent):
         cs = self._tsm.get(session_id)
         if cs is None or cs.pane_is_dead():
             return False
+        await self._await_pane_drive(cs)
         if self._tsm.has_pending_human(cs.chat_id):
             # The pane is showing a dialog leashd is asking the human about.
             # submit() types into it: the characters are read as the dialog's
@@ -1255,7 +1328,81 @@ class TmuxAgent(BaseAgent):
         cs = self._tsm.get(session_id)
         return bool(cs and cs.goal_active)
 
-    async def run_native_command(self, session: Session, command_text: str) -> str:
+    @staticmethod
+    async def _await_pane_drive(cs: TmuxClaudeSession) -> None:
+        """Hold a prompt back while leashd is driving the pane itself.
+
+        Typed into the ``/effort`` slider, the prompt's characters would be
+        read as the slider's own keys, and ``submit`` dismissing it as a stray
+        dialog would cancel the level the human just chose. The safeguards
+        drive wipes the composer, and the prompt with it.
+        """
+        deadline = time.monotonic() + EFFORT_DRIVE_WAIT_TIMEOUT
+        while (
+            cs.effort_drive_active or cs.safeguards_drive_active
+        ) and time.monotonic() < deadline:
+            await asyncio.sleep(EFFORT_DRIVE_WAIT_POLL)
+
+    def live_effort(self, session: Session) -> str | None:
+        """The effort level claude's statusLine last reported for this
+        conversation's live pane, or ``None`` when it has no pane yet."""
+        cs = self._tsm.get(session.session_id)
+        if cs is None or cs.pane_is_dead():
+            return None
+        return cs.last_effort
+
+    async def set_effort(self, session: Session, level: str) -> EffortDrive:
+        """Move this conversation's live pane to ``level`` for its claude
+        session only.
+
+        A conversation with no pane yet has nothing to drive (``no_pane``):
+        the engine's stored level reaches claude as ``--effort`` when the pane
+        spawns. A running response takes the change live, as it does for
+        someone typing ``/effort`` in the terminal. A turn whose prompt is
+        still being typed (``busy``) or a pane showing a dialog (``not_idle``)
+        is left alone, because the slider's keys would land in whatever owns
+        the screen.
+        """
+        if not self._tsm.is_bound:
+            raise AgentError(
+                "tmux runtime safety pipeline is not bound — this indicates "
+                "a wiring error in build_engine()."
+            )
+        cs = self._tsm.get(session.session_id)
+        if cs is None or cs.pane_is_dead():
+            return EffortDrive("no_pane")
+        await self._await_pane_drive(cs)
+        if (
+            cs.effort_drive_active
+            or cs.safeguards_drive_active
+            or self._tsm.has_pending_human(cs.chat_id)
+        ):
+            return EffortDrive("not_idle")
+        if cs.response_running():
+            if cs.followup_injecting:
+                return EffortDrive("busy")
+            if cs.dedicated_selector_present():
+                return EffortDrive("not_idle")
+            return await self._tsm.set_effort(cs, level)
+        if cs.turn is not None and not cs.turn.stop_event.is_set():
+            return EffortDrive("busy")
+        if not await cs.await_ready(PANE_READY_TIMEOUT):
+            return EffortDrive("not_idle")
+        deadline = time.monotonic() + NATIVE_COMMAND_IDLE_TIMEOUT
+        while not cs.is_idle_at_composer():
+            if time.monotonic() >= deadline:
+                return EffortDrive("not_idle")
+            await asyncio.sleep(0.3)
+        if cs.last_effort == level:
+            return EffortDrive("applied")
+        return await self._tsm.set_effort(cs, level)
+
+    async def run_native_command(
+        self,
+        session: Session,
+        command_text: str,
+        settings: RuntimeSettings | None = None,
+    ) -> str:
         """Type a claude-native slash command (``/model``, ``/compact``, …)
         into the chat's TUI pane exactly as a terminal user would, then return
         a snapshot of the resulting screen.
@@ -1273,7 +1420,7 @@ class TmuxAgent(BaseAgent):
                 "tmux runtime safety pipeline is not bound — this indicates "
                 "a wiring error in build_engine()."
             )
-        cs, _, _ = await self._ensure_session_pane(session, None)
+        cs, _, _ = await self._ensure_session_pane(session, settings)
         if cs.turn is not None and not cs.turn.stop_event.is_set():
             return (
                 "⏳ Claude is mid-turn — wait for it to finish (or /stop), "
@@ -1299,11 +1446,8 @@ class TmuxAgent(BaseAgent):
         if not snapshot:
             return "(claude terminal is blank — check /screen in a moment)"
         reply = f"🖥 claude ▸ {command_text}\n\n{_crop_to_command_view(snapshot, command_text)}"
-        command = command_text.split()[0]
-        if command == "/model":
+        if command_text.split()[0] == "/model":
             reply += self._model_pin_note(cs)
-        elif command == "/effort":
-            reply += EFFORT_SCOPE_NOTE
         return reply
 
     def _model_pin_note(self, cs: TmuxClaudeSession) -> str:

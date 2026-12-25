@@ -22,6 +22,7 @@ import base64
 import contextlib
 import hashlib
 import importlib.util
+import itertools
 import json
 import os
 import random
@@ -43,6 +44,7 @@ from leashd.agents.base import ToolActivity
 from leashd.agents.runtimes._helpers import (
     build_agent_browser_env,
     describe_tool,
+    describe_wait,
     parse_version,
     safe_callback,
 )
@@ -165,6 +167,9 @@ def _is_followup_text(queued: str, followup: str) -> bool:
 
 
 _UNANNOUNCED_TOOLS = frozenset({"SubagentHandback"})
+_WAIT_TOOL = "Yield"
+_MONITOR_EXPIRED = "[Monitor expired"
+_LAUNCH_LABELS_KEPT = 64
 _TASK_NOTIFICATION_ID_RE = re.compile(
     r"\A\s*<task-notification>\s*<task-id>([^<\s]+)</task-id>"
 )
@@ -191,6 +196,41 @@ def _notified_task_id(record: dict[str, Any]) -> str | None:
         return None
     match = _TASK_NOTIFICATION_ID_RE.match(content)
     return match.group(1) if match else None
+
+
+def _launched_background_task(record: dict[str, Any]) -> str | None:
+    """The id of a shell or monitor this record left running in the background."""
+    result = record.get("toolUseResult")
+    if not isinstance(result, dict):
+        return None
+    task_id = result.get("backgroundTaskId")
+    if task_id is None and "timeoutMs" in result:
+        task_id = result.get("taskId")
+    return task_id if isinstance(task_id, str) and task_id else None
+
+
+def _stopped_task_id(record: dict[str, Any]) -> str | None:
+    """The background task a ``TaskStop`` call ended."""
+    result = record.get("toolUseResult")
+    if not isinstance(result, dict) or "task_type" not in result:
+        return None
+    task_id = result.get("task_id")
+    return task_id if isinstance(task_id, str) and task_id else None
+
+
+def _ended_task_id(record: dict[str, Any]) -> str | None:
+    """The background task a ``<task-notification>`` says is over.
+
+    A monitor notifies on every event it sees and carries a ``<status>`` only
+    when its stream ends. One that runs out of time reports that as an event.
+    """
+    task_id = _notified_task_id(record)
+    if task_id is None:
+        return None
+    header, _, event = str(record["content"]).partition("<event>")
+    if "<status>" in header or event.startswith(_MONITOR_EXPIRED):
+        return task_id
+    return None
 
 
 def _prompt_text(record: dict[str, Any]) -> str:
@@ -813,12 +853,27 @@ _NATIVE_DIALOG_CURSOR_RE = re.compile(r"^(\s+)❯\s+(\S.*?)\s*$")
 
 _SESSION_SCOPED_CONFIRM_MARKER = "s to use this session only"
 _SLIDER_ADJUST_HINT = "←/→ to adjust"
-_SLIDER_SESSION_ONLY_HINT = "s for this session only"
+_SLIDER_SESSION_ONLY_HINTS = ("s for this session only", _SESSION_SCOPED_CONFIRM_MARKER)
 _SLIDER_MARKER = "▲"
 _SLIDER_TRACK_CHARS = "─━╌┆│" + _SLIDER_MARKER
+_SLIDER_TRACK_RE = re.compile(r"^(\s*)([─━╌┆│▲]{8,})(?:\s{2,}\S.*)?\s*$")
+_EFFORT_SLIDER_TITLE = "Effort"
+_EFFORT_DRIVE_OPEN_TIMEOUT_S = 5.0
+_EFFORT_DRIVE_CONFIRM_TIMEOUT_S = 6.0
+_EFFORT_DRIVE_POLL_S = 0.25
 _SLIDER_LABEL_RE = re.compile(r"\S+(?: \S+)*")
 _MODEL_SWITCH_CONFIRM_MARKER = "No, go back"
 _MODEL_SWITCH_YES_PREFIX = "Yes,"
+
+_SAFEGUARDS_DIALOG = "safeguards_dialog"
+_SAFEGUARDS_EDIT_PREFIX = "Edit prompt and retry"
+_SAFEGUARDS_DETAILS_RE = re.compile(r"Details:\s*`?\[(\w+)\]")
+SAFEGUARDS_EDIT_NOTE = (
+    "✏️ Claude's safeguards stopped this message and it was not answered. "
+    "Send an edited version to try again."
+)
+_COMPOSER_CLEAR_MAX_PRESSES = 60
+_COMPOSER_CLEAR_STEP_S = 0.15
 
 _DIALOG_DRIVE_CONFIRM_RETRIES = 3
 _DIALOG_DRIVE_CONFIRM_POLL_S = 0.8
@@ -854,6 +909,7 @@ _SPINNER_SCAN_ROWS = 6
 _SPINNER_ROW_RE = re.compile(r"^\s*[·✢✳*✶✻✽]\s+\S[^…]*…\s*(?:\(.*)?$")
 _QUEUED_MESSAGE_ROW_RE = re.compile(r"^\s+❯\s")
 _COMPOSER_RULE_RE = re.compile(r"^─{8,}")
+_FOOTER_FALLBACK_ROWS = 3
 _QUEUED_COMPOSER_HINT = "Press up to edit queued messages"
 _TOOL_IN_FLIGHT_MAX_S = 660.0
 _LATE_REPLY_SETTLE_S = 5.0
@@ -1103,6 +1159,33 @@ def _without_queued_messages(rows: list[str]) -> list[str]:
         if _QUEUED_MESSAGE_ROW_RE.match(rows[i]):
             top = i
     return rows[:top] + rows[end:]
+
+
+def _composer_footer_rows(screen: str) -> list[str]:
+    """The non-blank rows claude draws below the composer's box.
+
+    The footer has no fixed height. Claude lists running subagents under the
+    mode line, one row each, and puts notices above it::
+
+        ────────────────────────────────────────
+        ❯
+        ────────────────────────────────────────
+          ⚠ switched to Opus 5.5 after a flagged message · /model
+          ⏵⏵ auto mode on · 5 background tasks · ↓ to manage
+          ⏺ main
+          ◯ general-purpose  Browsing localhost home page
+          ◯ general-purpose  Reviewing localhost site design
+
+    So the box is found by its own shape: the last two rules on screen with
+    the ``❯`` row straight under the first. A dialog opens with a rule of its
+    own, which makes a composer quoted above it no longer the last box. With no
+    box on screen the last rows stand in for the footer.
+    """
+    rows = [row for row in screen.splitlines() if row.strip()]
+    rules = [i for i, row in enumerate(rows) if _COMPOSER_RULE_RE.match(row)]
+    if len(rules) >= 2 and rows[rules[-2] + 1].startswith("❯"):
+        return rows[rules[-1] + 1 :]
+    return rows[-_FOOTER_FALLBACK_ROWS:]
 
 
 def _dialog_rows(screen: str) -> list[str]:
@@ -1451,10 +1534,11 @@ class NativeDialogMatch:
 def _native_dialog_should_skip(screen: str) -> bool:
     if any(m in screen for m in TmuxClaudeSession._TRUST_MARKERS):
         return True
-    for marker_set in _NATIVE_DIALOG_SKIP_SETS:
-        if all(m in screen for m in marker_set):
-            return True
-    return False
+    lowered = screen.lower()
+    return any(
+        all(m.lower() in lowered for m in marker_set)
+        for marker_set in _NATIVE_DIALOG_SKIP_SETS
+    )
 
 
 def _shows_permission_prompt(screen: str) -> bool:
@@ -1485,11 +1569,23 @@ def _parse_numbered_options(
 
 
 _SELECTOR_CONFIRM_HINTS = (
-    "Enter to confirm",
-    "Esc to cancel",
-    "Enter to choose",
+    "enter to confirm",
+    "esc to cancel",
+    "enter to choose",
     _SESSION_SCOPED_CONFIRM_MARKER,
 )
+
+
+def _shows_confirm_hint(text: str) -> bool:
+    """Does ``text`` carry a selector's keyboard hint, in either spelling?
+
+    Claude Code 2.1.357 draws ``enter to confirm · esc to cancel`` where
+    earlier builds drew ``Enter to confirm · Esc to cancel``. Matching only the
+    capitalised form hid the "Session paused" safeguards dialog from the chat,
+    and the turn waited on it until someone looked at ``/screen``.
+    """
+    lowered = text.lower()
+    return any(hint in lowered for hint in _SELECTOR_CONFIRM_HINTS)
 
 
 def _selector_block_options(screen: str) -> list[tuple[int, bool, str]]:
@@ -1572,13 +1668,22 @@ def _hint_closes_block(lines: list[str], last: int) -> bool:
     whatever claude drew next, so rows above it are transcript: the ``/effort``
     slider is a box of its own with ``Enter to confirm`` in it, and the numbered
     "To ship" list in the reply above it was bridged as that dialog's options.
+    A composer drawn anywhere below makes the whole block transcript too: a
+    dialog takes the composer's place, so one above it is only quoted.
     """
-    for line in lines[last + 1 :]:
-        if _is_box_rule(line):
+    for i in range(last + 1, len(lines)):
+        if _is_box_rule(lines[i]):
             return False
-        if any(hint in line for hint in _SELECTOR_CONFIRM_HINTS):
-            return True
+        if _shows_confirm_hint(lines[i]):
+            return not _composer_drawn(lines[i + 1 :])
     return False
+
+
+def _composer_drawn(lines: list[str]) -> bool:
+    return any(
+        _COMPOSER_RULE_RE.match(rule) and row.startswith("❯")
+        for rule, row in itertools.pairwise(lines)
+    )
 
 
 def _dialog_title(screen: str, first_label: str) -> str | None:
@@ -1686,6 +1791,22 @@ class _Slider(NamedTuple):
     title: str | None
 
 
+@dataclass(frozen=True)
+class EffortDrive:
+    """How setting a pane's effort through claude's slider ended.
+
+    ``applied`` is confirmed by claude (its statusLine level or its "this
+    session only" line). ``unavailable`` means the slider does not offer the
+    level for this model, ``no_session_scope`` that it could only have been
+    saved as the user's default, ``not_opened`` that no slider appeared and
+    ``unconfirmed`` that the commit was sent but claude never confirmed it.
+    ``labels`` are the levels the slider offered.
+    """
+
+    outcome: str
+    labels: tuple[str, ...] = ()
+
+
 def _read_slider(screen: str) -> _Slider | None:
     """Claude's slider dialog: its level labels, the one it is set to, its title.
 
@@ -1699,9 +1820,17 @@ def _read_slider(screen: str) -> _Slider | None:
                  low     medium     high     xhigh      max       ultracode
            ←/→ to adjust · Enter to confirm · s for this session only · Esc to cancel
 
-    The scale is read upward from its hint row and never across a rule, the
-    marker selects the label whose centre is nearest to it, and the title is
-    the first row under the rule that opens the box. The ``/model`` picker's
+    2.1.353 puts a toggle beside the track and its hint beside the labels::
+
+                 ─▲────────────────────────────────────────      Ultracode  off
+                 low     medium     high     xhigh      max      tab to toggle
+           ←/→ to adjust · s to use this session only · enter to save · esc to cancel
+
+    The scale is read upward from its hint row and never across a rule, text
+    set two spaces or more past the track's end is a neighbouring widget and
+    labels starting past that end belong to it, the marker selects the label
+    whose centre is nearest to it, and the title is the first row under the
+    rule that opens the box. The ``/model`` picker's
     own effort row says ``←/→ to adjust`` too, but not on a row with a confirm
     hint, so it is not taken for a slider.
     """
@@ -1710,17 +1839,23 @@ def _read_slider(screen: str) -> _Slider | None:
         (i for i in range(len(lines) - 1, -1, -1) if _SLIDER_ADJUST_HINT in lines[i]),
         None,
     )
-    if hint is None or not any(h in lines[hint] for h in _SELECTOR_CONFIRM_HINTS):
+    if hint is None or not _shows_confirm_hint(lines[hint]):
         return None
     for track in range(hint - 1, -1, -1):
         line = lines[track]
         if _is_box_rule(line):
             return None
         column = line.find(_SLIDER_MARKER)
-        if column < 0 or line.strip(" " + _SLIDER_TRACK_CHARS):
+        track_match = _SLIDER_TRACK_RE.match(line)
+        if column < 0 or track_match is None or column >= track_match.end(2):
             continue
+        track_end = track_match.end(2)
         labels_row = next((ln for ln in lines[track + 1 : hint] if ln.strip()), "")
-        spans = list(_SLIDER_LABEL_RE.finditer(labels_row))
+        spans = [
+            span
+            for span in _SLIDER_LABEL_RE.finditer(labels_row)
+            if span.start() < track_end
+        ]
         if len(spans) < 2:
             return None
         position = min(
@@ -1735,6 +1870,58 @@ def _read_slider(screen: str) -> _Slider | None:
         )
         return _Slider([span.group() for span in spans], position, title)
     return None
+
+
+def _slider_offers_session_scope(screen: str) -> bool:
+    return any(hint in screen for hint in _SLIDER_SESSION_ONLY_HINTS)
+
+
+def _detect_safeguards_dialog(screen: str) -> NativeDialogMatch | None:
+    """Claude's "Session paused" dialog, drawn when a model's safeguards flag
+    the conversation::
+
+          Session paused
+
+          Opus 5.6's safeguards flagged this session. … Edit and retry, or
+          continue with Opus 5.5. …
+
+          Details: `[frontier_llm]`
+
+          ❯ 1. Switch to Opus 5.5
+            2. Edit prompt and retry with Opus 5.6
+
+          enter to confirm · esc to cancel
+    """
+    rows = _selector_block_options(screen)
+    labels = [label for _, _, label in rows]
+    if _safeguards_edit_row(labels) is None:
+        return None
+    flagged_by = labels[-1].rpartition(" with ")[2] if " with " in labels[-1] else ""
+    who = f"{flagged_by}'s safeguards" if flagged_by else "Claude's safeguards"
+    details = _SAFEGUARDS_DETAILS_RE.search(screen)
+    category = f" ({details.group(1)})" if details else ""
+    return NativeDialogMatch(
+        name=_SAFEGUARDS_DIALOG,
+        question=(
+            f"{who} flagged this conversation{category}, so Claude paused. "
+            "Pick how to go on, or send an edited message to retry with it."
+        ),
+        header="Session paused",
+        options=[{"label": label} for label in labels],
+        fingerprint=f"{_SAFEGUARDS_DIALOG}:{'|'.join(labels)}",
+        selected_row_index=next((i for i, (_, hl, _) in enumerate(rows) if hl), 0),
+    )
+
+
+def _safeguards_edit_row(labels: list[str]) -> int | None:
+    return next(
+        (
+            i
+            for i, label in enumerate(labels)
+            if label.startswith(_SAFEGUARDS_EDIT_PREFIX)
+        ),
+        None,
+    )
 
 
 def _detect_native_dialog(screen: str) -> NativeDialogMatch | None:
@@ -1802,7 +1989,7 @@ def _detect_native_dialog(screen: str) -> NativeDialogMatch | None:
             name="slider_dialog",
             question=(
                 f"{title} (this session only)"
-                if _SLIDER_SESSION_ONLY_HINT in screen
+                if _slider_offers_session_scope(screen)
                 else title
             ),
             header="Claude",
@@ -1813,6 +2000,10 @@ def _detect_native_dialog(screen: str) -> NativeDialogMatch | None:
             slider=True,
         )
 
+    safeguards = _detect_safeguards_dialog(screen)
+    if safeguards is not None:
+        return safeguards
+
     # Generic fallback: any pane state with a numbered-option list and a
     # known confirm-keyboard hint we don't already handle.
     #
@@ -1822,14 +2013,8 @@ def _detect_native_dialog(screen: str) -> NativeDialogMatch | None:
     # lingering "Esc to cancel" was bridged as a question, blocked the turn on
     # an answer nobody could give, stored the scraped prose as a user message,
     # and then drove its "chosen row" as a keystroke into the live agent.
-    has_confirm_hint = (
-        "Enter to confirm" in screen
-        or "Esc to cancel" in screen
-        or "Enter to choose" in screen
-        or _SESSION_SCOPED_CONFIRM_MARKER in screen
-    )
     rows, numbered = _dialog_block_options(screen)
-    if has_confirm_hint and rows:
+    if rows:
         options = [{"label": label} for _, _, label in rows]
         selected = next((i for i, (_, hl, _) in enumerate(rows) if hl), 0)
         # Best-effort question text: the line immediately above the first
@@ -1876,6 +2061,11 @@ def _native_dialog_on_screen(screen: str) -> bool:
     return bool(_dialog_block_options(screen)[0]) or (
         _detect_native_dialog(screen) is not None
     )
+
+
+def _selector_footer_at_bottom(screen: str) -> bool:
+    last = next((ln for ln in reversed(screen.splitlines()) if ln.strip()), "")
+    return "esc to cancel" in last.lower()
 
 
 @dataclass(frozen=True)
@@ -1983,11 +2173,13 @@ class TmuxTurn:
         self.stop_event = asyncio.Event()
         self.text_parts: list[str] = []
         self.tools_used: list[str] = []
+        self.sidebar_plan_path: str | None = None
         self.cost_usd: float = 0.0
         self.usage = TurnUsage()
         self.num_turns: int = 0
         self.is_error: bool = False
         self.api_error: str | None = None
+        self.closing_note: str | None = None
         self.interrupted: bool = False
         self.reply_parts: int | None = None
         self._parts_at_stop: int = 0
@@ -2013,6 +2205,7 @@ class TmuxTurn:
         self.duration_ms: int = 0
         self.on_text_chunk = on_text_chunk
         self.on_tool_activity = on_tool_activity
+        self.wait_call_id: str | None = None
         self._activity_claims_hook: dict[str, int] = {}
         self._activity_claims_jsonl: dict[str, int] = {}
         # Returns True while a Claude Code ``/goal`` is active in the pane. When
@@ -2355,6 +2548,8 @@ class TmuxClaudeSession:
         self.claude_uuid: str | None = None
         self.title: str | None = None
         self.background_agents: dict[str, str] = {}
+        self.background_work: dict[str, str] = {}
+        self._launch_labels: dict[str, str] = {}
         self.turn: TmuxTurn | None = None
         # Per-turn plan-gate state — shared logic with the engine's
         # can_use_tool. Recreated each turn in begin_turn() so it survives
@@ -2421,6 +2616,9 @@ class TmuxClaudeSession:
         self.dialog_watcher_task: asyncio.Task[None] | None = None
         self.failed_dialog_fingerprints: dict[str, float] = {}
         self.last_model: str | None = None
+        self.last_effort: str | None = None
+        self.effort_drive_active = False
+        self.safeguards_drive_active = False
         # Post-mortem state. When a pane dies mid-turn the pane — and with it
         # everything the claude TUI printed on its way out — is already gone by
         # the time leashd's liveness poll notices, so the abort has nothing to
@@ -2671,7 +2869,6 @@ class TmuxClaudeSession:
         return _without_side_panel(screen)
 
     _MODE_INDICATOR_RE = re.compile(r"(?:⏵⏵|⏸)\s+[A-Za-z][A-Za-z ]*\bon\b")
-    _FOOTER_SCAN_LINES = 3
     # claude's folder-trust gate, across both wordings the CLI has shipped:
     # the legacy "Do you trust the files in this folder?" prompt and the
     # 2.1.2xx "Accessing workspace / Quick safety check" workspace dialog that
@@ -2743,13 +2940,17 @@ class TmuxClaudeSession:
         footer with its own ``Esc to cancel`` line, and that must keep reading
         as not-a-composer or leashd types prompt text into a selector. The
         literal hints stay as the fallback for wordings that draw no indicator.
+
+        The region runs from the composer's box to the bottom of the pane
+        (:func:`_composer_footer_rows`). Read as the last three rows, it lost
+        the mode line as soon as two subagents were listed under it, and with a
+        background shell holding the hint back every message sent to such a
+        pane was dropped after 45 seconds.
         """
         if any(m in screen for m in self._IDLE_MARKERS):
             return True
-        lines = [ln for ln in screen.splitlines() if ln.strip()]
         return any(
-            self._MODE_INDICATOR_RE.search(ln)
-            for ln in lines[-self._FOOTER_SCAN_LINES :]
+            self._MODE_INDICATOR_RE.search(row) for row in _composer_footer_rows(screen)
         )
 
     def trust_prompt_present(self, screen: str | None = None) -> bool:
@@ -3081,6 +3282,21 @@ class TmuxClaudeSession:
         """
         with contextlib.suppress(Exception):
             self.send_keys("C-u", literal=False)
+
+    async def empty_composer(self) -> None:
+        """Wipe a composer that may hold several lines.
+
+        ``C-u`` clears one line at a time and does nothing once the composer is
+        empty, so it is pressed until the composer stops changing.
+        """
+        before = _composer_region(self.capture())
+        for _ in range(_COMPOSER_CLEAR_MAX_PRESSES):
+            self.clear_composer()
+            await asyncio.sleep(_COMPOSER_CLEAR_STEP_S)
+            after = _composer_region(self.capture())
+            if after == before:
+                return
+            before = after
 
     async def _drive_submission(
         self, text: str, max_enter_presses: int, *, followup: bool = False
@@ -3776,12 +3992,12 @@ class TmuxClaudeSession:
     # the interactive TUI — claude renders it and blocks on a keystroke
     # (verified claude 2.1.148; the headless `updatedInput.answers` contract is
     # SDK-only). So leashd selects the human's already-collected answer in-pane.
-    _QUESTION_SELECTOR_MARKERS = ("Enter to select", "to navigate")
+    _QUESTION_SELECTOR_MARKERS = ("enter to select", "to navigate")
     _QUESTION_FREETEXT_MARKER = "type something"
     _QUESTION_ROW_RE = re.compile(r"^\s*(❯)?\s*(\d+)\.\s")
     _QUESTION_CHECKBOX_RE = re.compile(r"^\s*(?:❯)?\s*(\d+)\.\s*\[([^\]]?)\]")
     _QUESTION_ADVANCE_RE = re.compile(r"^\s*(❯)?\s+(?:Next|Submit)\s*$")
-    _QUESTION_TAB_BAR_RE = re.compile(r"^\s*←.*→\s*$")
+    _QUESTION_TAB_BAR_RE = re.compile(r"^\s*(?:←.*→|Ask\s{2,}\S.*)\s*$")
     # claude 2.1.150 wraps a multi-question AskUserQuestion with a final
     # "Review your answers" page: every individual selector lands the answer
     # for that one question and auto-advances to the next tab, then the
@@ -3801,12 +4017,21 @@ class TmuxClaudeSession:
     # model and the turn hangs (verified live 2026-05-23). The signature is
     # the literal "Submit answers" / "Cancel" pair next to a "Ready to
     # submit" prompt.
-    _SUBMIT_REVIEW_MARKERS = ("Submit answers", "Cancel", "Ready to submit")
+    #
+    # 2.1.357 drops the "Ready to submit" line and draws the page under the
+    # ordinary question footer, so the two rows are what identify it.
+    _SUBMIT_REVIEW_ROWS_RE = re.compile(
+        r"^\s*(?:❯\s*)?1\.\s+Submit answers\s*\n\s*(?:❯\s*)?2\.\s+Cancel\s*$",
+        re.MULTILINE,
+    )
 
     def question_selector_present(self, screen: str | None = None) -> bool:
         s = self.capture() if screen is None else screen
-        return all(m in s for m in self._QUESTION_SELECTOR_MARKERS) and (
-            self._ends_on_dialog(s, self._QUESTION_SELECTOR_MARKERS[:1])
+        lowered = s.lower()
+        return (
+            all(m in lowered for m in self._QUESTION_SELECTOR_MARKERS)
+            and self._ends_on_dialog(lowered, self._QUESTION_SELECTOR_MARKERS[:1])
+            and not self.submit_review_present(s)
         )
 
     def submit_review_present(self, screen: str | None = None) -> bool:
@@ -3814,8 +4039,8 @@ class TmuxClaudeSession:
         page on screen (the post-2.1.150 ``Submit answers``/``Cancel`` step
         that follows the last per-question selector)."""
         s = self.capture() if screen is None else screen
-        return all(m in s for m in self._SUBMIT_REVIEW_MARKERS) and (
-            self._ends_on_dialog(s, self._SUBMIT_REVIEW_MARKERS[2:])
+        return self._SUBMIT_REVIEW_ROWS_RE.search(s) is not None and (
+            self._ends_on_dialog(s, ("Submit answers",))
         )
 
     @classmethod
@@ -3831,7 +4056,7 @@ class TmuxClaudeSession:
         lines = screen.splitlines()
         footer = None
         for i, line in enumerate(lines):
-            if "Enter to select" in line:
+            if "enter to select" in line.lower():
                 footer = i
         if footer is None:
             return lines
@@ -4460,6 +4685,51 @@ class TmuxClaudeSession:
     def complete_turn(self, *, is_error: bool = False) -> None:
         if self.turn is not None:
             self.turn.complete(is_error=is_error)
+
+    def describe_call(self, tool_name: str, tool_input: dict[str, Any]) -> str:
+        if tool_name == _WAIT_TOOL:
+            return describe_wait(list(self.background_work.values()))
+        return describe_tool(tool_name, tool_input)
+
+    def note_launch_labels(self, blocks: list[Any]) -> None:
+        """Remember what each call says it does, for when it goes to the background."""
+        for block in blocks:
+            if not isinstance(block, dict) or block.get("type") != "tool_use":
+                continue
+            call_id = str(block.get("id") or "")
+            tool_input = block.get("input")
+            if not call_id or not isinstance(tool_input, dict):
+                continue
+            name = str(block.get("name", ""))
+            self._launch_labels[call_id] = str(
+                tool_input.get("description") or ""
+            ).strip() or describe_tool(name, tool_input)
+        while len(self._launch_labels) > _LAUNCH_LABELS_KEPT:
+            del self._launch_labels[next(iter(self._launch_labels))]
+
+    def track_background_work(self, record: dict[str, Any]) -> bool:
+        """Follow one tool result's launch or stop. True when the set changed."""
+        call_id = next(
+            (
+                str(block.get("tool_use_id") or "")
+                for block in _content_blocks(record)
+                if block.get("type") == "tool_result"
+            ),
+            "",
+        )
+        label = self._launch_labels.pop(call_id, "")
+        stopped = _stopped_task_id(record)
+        if stopped is not None:
+            return self.background_work.pop(stopped, None) is not None
+        agent = _launched_background_agent(record)
+        if agent is not None:
+            task_id, label = agent
+        else:
+            task_id = _launched_background_task(record) or ""
+        if not task_id or task_id in self.background_work:
+            return False
+        self.background_work[task_id] = label
+        return True
 
     def note_hooked_call(
         self, tool_use_id: str, tool_name: str, tool_input: dict[str, Any]
@@ -5737,6 +6007,7 @@ class TmuxSessionManager:
             mode=mode,
             perm_mode=perm_mode,
             model=model,
+            effort=(settings.effort if settings else None) or self._config.effort,
             resumed=resume_uuid is not None,
         )
         return cs
@@ -6004,11 +6275,15 @@ class TmuxSessionManager:
         tool_use_id = str(body.get("tool_use_id") or "")
         if cs is not None:
             cs.note_hooked_call(tool_use_id, tool_name, tool_input)
+        subagent_waits = tool_name == _WAIT_TOOL and bool(body.get("agent_id"))
         if cs is not None and cs.turn is not None:
             cs.turn.mark_activity()
+            if tool_name == _WAIT_TOOL and not subagent_waits:
+                cs.turn.wait_call_id = tool_use_id or None
             if (
                 cs.turn.on_tool_activity is not None
                 and tool_name not in _UNANNOUNCED_TOOLS
+                and not subagent_waits
                 and cs.turn.claim_hook_activity(
                     _tool_identity_key("", tool_name, tool_input)
                 )
@@ -6017,7 +6292,7 @@ class TmuxSessionManager:
                     cs.turn.on_tool_activity,
                     ToolActivity(
                         tool_name=tool_name,
-                        description=describe_tool(tool_name, tool_input),
+                        description=cs.describe_call(tool_name, tool_input),
                     ),
                     log_event="tmux_pre_tool_activity_error",
                 )
@@ -6772,14 +7047,21 @@ class TmuxSessionManager:
             self._gatekeeper.enable_tool_auto_approve(cs.chat_id, "Edit")
 
     def on_status_line(self, body: dict[str, Any], *, pane_token: str | None) -> None:
-        """Take claude's own running cost from its statusLine payload.
+        """Take claude's own running cost and effort level from its statusLine
+        payload.
 
         Resolved by pane token alone: the statusLine redraws every few hundred
         milliseconds, and binding a uuid is a lifecycle decision it must not
-        drive.
+        drive. The effort level is the one claude runs at after clamping it to
+        the model, so it is what ``/effort`` reports and confirms against.
         """
         session_id = self._by_pane_token.get(pane_token or "")
         cs = self._sessions.get(session_id) if session_id else None
+        effort = body.get("effort")
+        if cs is not None and isinstance(effort, dict):
+            level = effort.get("level")
+            if isinstance(level, str) and level:
+                cs.last_effort = level
         cost = body.get("cost")
         claude_uuid = body.get("session_id")
         if cs is None or not isinstance(cost, dict) or not isinstance(claude_uuid, str):
@@ -6990,8 +7272,11 @@ class TmuxSessionManager:
                     turn = cs.turn
                     if turn is not None and not turn.stop_event.is_set():
                         turn.complete()
-                if cs.dedicated_selector_present(screen) or _shows_permission_prompt(
-                    screen
+                if (
+                    cs.effort_drive_active
+                    or cs.safeguards_drive_active
+                    or cs.dedicated_selector_present(screen)
+                    or _shows_permission_prompt(screen)
                 ):
                     continue
                 match = _detect_native_dialog(screen)
@@ -7107,6 +7392,9 @@ class TmuxSessionManager:
                 session_id=cs.session_id,
                 name=match.name,
             )
+            if match.name == _SAFEGUARDS_DIALOG:
+                await self._answer_safeguards_dialog(cs, match, None)
+                return
             with contextlib.suppress(Exception):
                 cs.send_keys("Escape", literal=False)
             return
@@ -7128,6 +7416,7 @@ class TmuxSessionManager:
                 tool_input,
                 user_id=cs.user_id,
                 session_id=cs.session_id,
+                native_dialog=True,
             )
         except Exception:
             logger.exception(
@@ -7150,6 +7439,9 @@ class TmuxSessionManager:
                 chosen_label = answers.get(match.question)
                 if not isinstance(chosen_label, str):
                     chosen_label = None
+        if match.name == _SAFEGUARDS_DIALOG:
+            await self._answer_safeguards_dialog(cs, match, chosen_label)
+            return
         if chosen_label is None:
             dialog_open = self._native_dialog_still_open(cs)
             logger.warning(
@@ -7222,7 +7514,9 @@ class TmuxSessionManager:
                     if not on_target:
                         break
                     on_target = await self._set_slider(cs, chosen_idx)
-                elif session_scoped and on_target:
+                elif session_scoped:
+                    if not on_target:
+                        break
                     on_target = await self._navigate_dialog_highlight(cs, chosen_idx)
                     if on_target:
                         cs.send_keys("s", literal=True)
@@ -7252,7 +7546,9 @@ class TmuxSessionManager:
                     screen_tail=" ".join(screen.split())[-220:],
                 )
                 cs.failed_dialog_fingerprints[match.fingerprint] = time.monotonic()
-                if _native_dialog_on_screen(screen):
+                if _native_dialog_on_screen(screen) or _selector_footer_at_bottom(
+                    screen
+                ):
                     await self._dismiss_open_dialog(cs)
         except Exception:
             logger.exception(
@@ -7271,6 +7567,73 @@ class TmuxSessionManager:
             session_scoped=session_scoped,
             confirmed=confirmed,
         )
+
+    async def _answer_safeguards_dialog(
+        self, cs: TmuxClaudeSession, match: NativeDialogMatch, answer: str | None
+    ) -> None:
+        """Drive the "Session paused" dialog and leave the turn consistent.
+
+        Its row digit commits outright, and the edit row puts the flagged
+        prompt back into the composer. An Enter after the digit would resend
+        that prompt unedited, so none is ever pressed. Switching carries the
+        turn on with the other model. Every other answer means the flagged
+        prompt is not going to run: it is wiped from the composer, and the turn
+        either goes on with the edited message the human sent or ends with a
+        note, because claude reports no ``Stop`` for a prompt it took back.
+        """
+        labels = [option["label"] for option in match.options]
+        edit_row = _safeguards_edit_row(labels)
+        chosen = labels.index(answer) if answer in labels else edit_row
+        switching = chosen != edit_row
+        cs.safeguards_drive_active = True
+        try:
+            still_open = _detect_safeguards_dialog(cs.capture())
+            if chosen is None or still_open is None:
+                logger.warning(
+                    "tmux_native_dialog_gone_before_drive",
+                    session_id=cs.session_id,
+                    tmux_name=cs.tmux_name,
+                    name=match.name,
+                )
+                if answer is not None and answer not in labels:
+                    await self._answer_native_dialog_with_text(cs, match, answer)
+                return
+            cs.send_keys(str(chosen + 1), literal=True)
+            confirmed = await self._await_composer(cs)
+            logger.info(
+                "tmux_safeguards_dialog_answered",
+                session_id=cs.session_id,
+                chat_id=cs.chat_id,
+                tmux_name=cs.tmux_name,
+                switched=switching,
+                edited=answer is not None and answer not in labels,
+                confirmed=confirmed,
+            )
+            if switching or not confirmed:
+                return
+            await cs.empty_composer()
+            if answer is not None and answer not in labels and await cs.submit(answer):
+                return
+            turn = cs.turn
+            if turn is not None and not turn.stop_event.is_set():
+                turn.closing_note = SAFEGUARDS_EDIT_NOTE
+                turn.force_complete()
+        except Exception:
+            logger.exception(
+                "tmux_native_dialog_drive_error",
+                session_id=cs.session_id,
+                name=match.name,
+            )
+        finally:
+            cs.safeguards_drive_active = False
+
+    @staticmethod
+    async def _await_composer(cs: TmuxClaudeSession) -> bool:
+        for _ in range(_DIALOG_DRIVE_CONFIRM_RETRIES):
+            await asyncio.sleep(_DIALOG_DRIVE_CONFIRM_POLL_S)
+            if cs._composer_accepts_input(cs.capture()):
+                return True
+        return False
 
     @staticmethod
     def _native_dialog_still_open(cs: TmuxClaudeSession) -> bool:
@@ -7321,25 +7684,117 @@ class TmuxSessionManager:
         )
         cs.send_keys(str(yes_number), literal=True)
 
-    @staticmethod
-    async def _set_slider(cs: TmuxClaudeSession, chosen_idx: int) -> bool:
-        """Move the slider's marker onto ``chosen_idx`` one verified arrow at a
-        time, then commit it. False when the slider is gone or the budget runs
-        out, with nothing committed.
+    async def set_effort(self, cs: TmuxClaudeSession, level: str) -> EffortDrive:
+        """Set the pane's reasoning effort for this claude session only.
 
-        ``s`` commits where the slider offers it. Its Enter saves the level as
-        the default in the user's own ``~/.claude/settings.json``, which leashd
-        never writes and which every terminal session of theirs then inherits.
+        Opens claude's ``/effort`` slider, moves its marker onto ``level`` and
+        commits with ``s``. ``/effort <level>`` and the slider's Enter both
+        save the level as the default in the user's own
+        ``~/.claude/settings.json`` (2.1.353 says so: "saved as your default
+        for new sessions"), so neither is ever pressed: a slider without the
+        session-only choice is cancelled instead. The caller has checked the
+        composer has the keyboard, idle or under a running response: claude
+        opens the slider over a response without disturbing it, and the level
+        applies from its next request. The dialog watcher stands aside for the
+        whole drive, or it would bridge the slider leashd itself opened.
         """
+        cs.effort_drive_active = True
+        try:
+            return await self._drive_effort_slider(cs, level)
+        finally:
+            cs.effort_drive_active = False
+
+    async def _drive_effort_slider(
+        self, cs: TmuxClaudeSession, level: str
+    ) -> EffortDrive:
+        if not await cs.submit("/effort", max_enter_presses=1, plain_keys=True):
+            cs.clear_composer()
+            return EffortDrive("not_opened")
+        slider = await self._await_effort_slider(cs)
+        if slider is None:
+            screen = cs.capture()
+            logger.warning(
+                "tmux_effort_slider_not_opened",
+                session_id=cs.session_id,
+                screen_tail=" ".join(screen.split())[-220:],
+            )
+            if cs._composer_accepts_input(screen):
+                if "/effort" in _composer_region(screen):
+                    cs.clear_composer()
+            else:
+                with contextlib.suppress(Exception):
+                    cs.send_keys("Escape", literal=False)
+            return EffortDrive("not_opened")
+        labels = tuple(slider.labels)
+        if level not in labels:
+            await self._cancel_effort_slider(cs)
+            return EffortDrive("unavailable", labels=labels)
+        on_target = await self._move_slider(cs, labels.index(level))
+        if on_target is None:
+            await self._cancel_effort_slider(cs)
+            return EffortDrive("unconfirmed", labels=labels)
+        if not _slider_offers_session_scope(on_target):
+            await self._cancel_effort_slider(cs)
+            return EffortDrive("no_session_scope", labels=labels)
+        cs.send_keys("s", literal=True)
+        confirmed = await self._await_effort_applied(cs, level)
+        logger.info(
+            "tmux_effort_set",
+            session_id=cs.session_id,
+            tmux_name=cs.tmux_name,
+            level=level,
+            confirmed=confirmed,
+            status_line_effort=cs.last_effort,
+        )
+        if confirmed:
+            cs.last_effort = level
+        return EffortDrive("applied" if confirmed else "unconfirmed", labels=labels)
+
+    @staticmethod
+    async def _await_effort_slider(cs: TmuxClaudeSession) -> _Slider | None:
+        deadline = time.monotonic() + _EFFORT_DRIVE_OPEN_TIMEOUT_S
+        while time.monotonic() < deadline:
+            slider = _read_slider(cs.capture())
+            if slider is not None and slider.title == _EFFORT_SLIDER_TITLE:
+                return slider
+            await asyncio.sleep(_EFFORT_DRIVE_POLL_S)
+        return None
+
+    @staticmethod
+    async def _await_effort_applied(cs: TmuxClaudeSession, level: str) -> bool:
+        confirmation = f"Set effort level to {level} (this session only)"
+        deadline = time.monotonic() + _EFFORT_DRIVE_CONFIRM_TIMEOUT_S
+        while time.monotonic() < deadline:
+            await asyncio.sleep(_EFFORT_DRIVE_POLL_S)
+            screen = cs.capture()
+            if _read_slider(screen) is not None:
+                continue
+            if cs.last_effort == level or confirmation in screen:
+                return True
+        return False
+
+    @staticmethod
+    async def _cancel_effort_slider(cs: TmuxClaudeSession) -> None:
+        for _ in range(_DIALOG_DRIVE_CONFIRM_RETRIES):
+            if _read_slider(cs.capture()) is None:
+                return
+            with contextlib.suppress(Exception):
+                cs.send_keys("Escape", literal=False)
+            await asyncio.sleep(_DIALOG_DRIVE_CONFIRM_POLL_S)
+
+    @staticmethod
+    async def _move_slider(cs: TmuxClaudeSession, chosen_idx: int) -> str | None:
+        """Move the slider's marker onto ``chosen_idx`` one verified arrow at a
+        time. Returns the screen that shows it there, so the commit is chosen
+        from what was verified; ``None`` when the slider is gone or the budget
+        runs out."""
         for _ in range(_DIALOG_NAV_MAX_STEPS):
             screen = cs.capture()
             slider = _read_slider(screen)
             if slider is None:
-                return False
+                return None
             if slider.position == chosen_idx:
-                session_only = _SLIDER_SESSION_ONLY_HINT in screen
-                cs.send_keys("s" if session_only else "Enter", literal=session_only)
-                return True
+                return screen
             cs.send_keys(
                 "Right" if chosen_idx > slider.position else "Left", literal=False
             )
@@ -7350,7 +7805,24 @@ class TmuxSessionManager:
             tmux_name=cs.tmux_name,
             chosen_idx=chosen_idx,
         )
-        return False
+        return None
+
+    @staticmethod
+    async def _set_slider(cs: TmuxClaudeSession, chosen_idx: int) -> bool:
+        """Move the slider's marker onto ``chosen_idx`` one verified arrow at a
+        time, then commit it. False when the slider is gone or the budget runs
+        out, with nothing committed.
+
+        ``s`` commits where the slider offers it. Its Enter saves the level as
+        the default in the user's own ``~/.claude/settings.json``, which leashd
+        never writes and which every terminal session of theirs then inherits.
+        """
+        on_target = await TmuxSessionManager._move_slider(cs, chosen_idx)
+        if on_target is None:
+            return False
+        session_only = _slider_offers_session_scope(on_target)
+        cs.send_keys("s" if session_only else "Enter", literal=session_only)
+        return True
 
     @staticmethod
     async def _navigate_dialog_highlight(
@@ -7366,7 +7838,7 @@ class TmuxSessionManager:
         for _ in range(_DIALOG_NAV_MAX_STEPS):
             screen = cs.capture()
             rows = (
-                _parse_numbered_options(screen)
+                _selector_block_options(screen)
                 if numbered
                 else _cursor_block_options(screen)
             )
@@ -7417,7 +7889,8 @@ class TmuxSessionManager:
             cs.bill(obj)
             content = message.get("content", [])
             if isinstance(content, list):
-                await self._process_blocks(turn, content)
+                cs.note_launch_labels(content)
+                await self._process_blocks(turn, content, describe=cs.describe_call)
             if live_turn is not None:
                 live_turn.api_error = _api_error_kind(obj)
             if turn is not None:
@@ -7427,11 +7900,16 @@ class TmuxSessionManager:
         if obj_type == "user":
             for block in _content_blocks(obj):
                 if block.get("type") == "tool_result":
-                    cs.forget_hooked_call(str(block.get("tool_use_id") or ""))
+                    call_id = str(block.get("tool_use_id") or "")
+                    cs.forget_hooked_call(call_id)
+                    if turn is not None and call_id and turn.wait_call_id == call_id:
+                        turn.wait_call_id = None
             launched = _launched_background_agent(obj)
             if launched is not None and launched[0] not in cs.background_agents:
                 cs.background_agents[launched[0]] = launched[1]
                 await self._announce_background_agents(cs)
+            if cs.track_background_work(obj):
+                await self._refresh_wait(cs)
             if live_turn is not None and _is_interrupt_record(obj):
                 live_turn.interrupted = True
             if turn is not None:
@@ -7445,6 +7923,12 @@ class TmuxSessionManager:
                 if finished is not None and finished in cs.background_agents:
                     del cs.background_agents[finished]
                     await self._announce_background_agents(cs)
+                ended = _ended_task_id(obj)
+                if (
+                    ended is not None
+                    and cs.background_work.pop(ended, None) is not None
+                ):
+                    await self._refresh_wait(cs)
             return
 
         if obj_type == "ai-title":
@@ -7463,7 +7947,34 @@ class TmuxSessionManager:
             ):
                 self._spawn_late_reply(cs, turn)
 
+    @staticmethod
+    async def _refresh_wait(cs: TmuxClaudeSession) -> None:
+        """Rewrite the line of a ``Yield`` in progress when its work changes.
+
+        The last item to finish is what wakes claude, so the line keeps naming
+        it instead of going vague for the moment before claude carries on.
+        """
+        turn = cs.turn
+        if (
+            turn is None
+            or turn.stop_event.is_set()
+            or turn.wait_call_id is None
+            or turn.on_tool_activity is None
+            or not cs.background_work
+        ):
+            return
+        await safe_callback(
+            turn.on_tool_activity,
+            ToolActivity(
+                tool_name=_WAIT_TOOL,
+                description=cs.describe_call(_WAIT_TOOL, {}),
+                is_update=True,
+            ),
+            log_event="tmux_wait_refresh_error",
+        )
+
     async def _forget_background_agents(self, cs: TmuxClaudeSession) -> None:
+        cs.background_work.clear()
         if not cs.background_agents:
             return
         cs.background_agents.clear()
@@ -7556,7 +8067,12 @@ class TmuxSessionManager:
             turn.complete()
 
     @staticmethod
-    async def _process_blocks(turn: TmuxTurn | None, blocks: list[Any]) -> None:
+    async def _process_blocks(
+        turn: TmuxTurn | None,
+        blocks: list[Any],
+        *,
+        describe: Callable[[str, dict[str, Any]], str] = describe_tool,
+    ) -> None:
         if turn is None:
             return
         if turn._completion_seen_this_response:
@@ -7587,7 +8103,12 @@ class TmuxSessionManager:
                 name = str(block.get("name", ""))
                 turn.note_tool_use(name)
                 tool_input = block.get("input", {}) or {}
-                desc = describe_tool(name, tool_input)
+                plan_path = sidebar_plan_written(name, tool_input)
+                if plan_path is not None:
+                    turn.sidebar_plan_path = plan_path
+                if name == _WAIT_TOOL:
+                    turn.wait_call_id = str(block.get("id") or "") or None
+                desc = describe(name, tool_input)
                 if turn.on_tool_activity and turn.claim_jsonl_activity(
                     _tool_identity_key("", name, tool_input)
                 ):
@@ -7973,6 +8494,35 @@ class TmuxSessionManager:
         # Reap anything still on the socket (orphans / races) so a daemon
         # stop or restart never leaves a stale `claude` serving the user.
         self.kill_owned_sessions()
+
+
+SIDEBAR_PLAN_FILE = "plan-for-review.md"
+SIDEBAR_PLAN_DIR_SUFFIX = "-drafts"
+_FILE_WRITING_TOOLS = frozenset({"Write", "Edit", "MultiEdit"})
+
+
+def sidebar_plan_written(tool_name: str, tool_input: dict[str, Any]) -> str | None:
+    """Path of Claude Code's sidebar plan when this call writes it.
+
+    Claude Code 2.1.347+ keeps a plan in ``~/.claude/plans/<id>-drafts/
+    plan-for-review.md``, opens it in a sidebar beside the transcript and
+    answers in one sentence. A chat has no sidebar, so the file is the plan.
+    """
+    if tool_name not in _FILE_WRITING_TOOLS:
+        return None
+    raw = tool_input.get("file_path")
+    if not isinstance(raw, str):
+        return None
+    path = Path(raw)
+    drafts = path.parent
+    if (
+        path.name == SIDEBAR_PLAN_FILE
+        and drafts.name.endswith(SIDEBAR_PLAN_DIR_SUFFIX)
+        and drafts.parent.name == "plans"
+        and drafts.parent.parent.name == ".claude"
+    ):
+        return raw
+    return None
 
 
 def _tools_footer(tools_used: list[str]) -> str:

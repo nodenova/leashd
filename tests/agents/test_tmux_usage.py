@@ -198,6 +198,21 @@ def test_status_line_is_routed_by_pane_token_only(tsm):
     assert cs.native_cost_total == pytest.approx(0.5)
 
 
+def test_status_line_records_the_effort_claude_runs_at(tsm):
+    cs = _session(tsm)
+    tsm._by_pane_token["tok-1"] = cs.session_id
+
+    tsm.on_status_line({"effort": {"level": "high"}}, pane_token="tok-other")
+    assert cs.last_effort is None
+
+    tsm.on_status_line({"effort": {"level": "high"}}, pane_token="tok-1")
+    assert cs.last_effort == "high"
+
+    tsm.on_status_line({"effort": {"level": ""}}, pane_token="tok-1")
+    tsm.on_status_line({"effort": "max"}, pane_token="tok-1")
+    assert cs.last_effort == "high"
+
+
 async def test_settling_waits_for_a_status_redraw_after_the_last_request(tsm):
     cs = _session(tsm)
     cs.note_native_cost("uuid-1", 0.0)

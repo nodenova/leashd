@@ -60,6 +60,7 @@ class PendingInteraction(BaseModel):
     user_id: str | None = None
     session_id: str | None = None
     description: str = ""
+    native_dialog: bool = False
 
 
 class InteractionCoordinator:
@@ -97,6 +98,7 @@ class InteractionCoordinator:
         *,
         user_id: str | None = None,
         session_id: str | None = None,
+        native_dialog: bool = False,
     ) -> PermissionAllow | PermissionDeny:
         questions = tool_input.get("questions", [])
         if not questions:
@@ -122,6 +124,7 @@ class InteractionCoordinator:
                 options=options,
                 user_id=user_id,
                 session_id=session_id,
+                native_dialog=native_dialog,
             )
             self.pending[interaction_id] = pending
             self._chat_index[chat_id] = interaction_id
@@ -407,6 +410,51 @@ class InteractionCoordinator:
         )
         await self.connector.clear_question_message(chat_id)
         pending.answer = text
+        pending.event.set()
+        return True
+
+    def _pending_native_dialog(self, chat_id: str) -> PendingInteraction | None:
+        pending = self.pending.get(self._chat_index.get(chat_id, ""))
+        return pending if pending is not None and pending.native_dialog else None
+
+    async def withdraw_native_dialog(self, chat_id: str) -> bool:
+        """Drop the question mirroring a dialog on claude's own terminal.
+
+        The runtime closes the dialog as it does for any unanswered one. True
+        when there was such a question.
+        """
+        pending = self._pending_native_dialog(chat_id)
+        if pending is None:
+            return False
+        logger.info(
+            "native_dialog_withdrawn",
+            chat_id=chat_id,
+            interaction_id=pending.interaction_id,
+        )
+        await self.connector.clear_question_message(chat_id)
+        self.pending.pop(pending.interaction_id, None)
+        self._chat_index.pop(chat_id, None)
+        pending.event.set()
+        return True
+
+    async def answer_native_dialog(self, chat_id: str, label: str) -> bool:
+        """Answer that question with the option reading ``label``, so a pick
+        made elsewhere does not leave it waiting. True when it was answered."""
+        pending = self._pending_native_dialog(chat_id)
+        if pending is None:
+            return False
+        option = next(
+            (
+                o["label"]
+                for o in pending.options
+                if " ".join(o["label"].split()) == label
+            ),
+            None,
+        )
+        if option is None:
+            return False
+        await self.connector.clear_question_message(chat_id)
+        pending.answer = option
         pending.event.set()
         return True
 

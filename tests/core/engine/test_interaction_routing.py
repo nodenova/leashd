@@ -142,6 +142,106 @@ class TestEngineInteractionRouting:
         assert result.behavior == "allow"
         assert result.updated_input["answers"]["Q?"] == "custom answer"
 
+    @staticmethod
+    def _picker_question():
+        return {
+            "questions": [
+                {
+                    "question": "Select model",
+                    "header": "Claude",
+                    "options": [{"label": "Opus 5.6 ✔      Everyday"}],
+                    "multiSelect": False,
+                }
+            ]
+        }
+
+    def _dialog_engine(
+        self, config, fake_agent, policy_engine, audit_logger, mock_connector
+    ):
+        coordinator = InteractionCoordinator(mock_connector, config)
+        eng = Engine(
+            connector=mock_connector,
+            agent=fake_agent,
+            config=config,
+            session_manager=SessionManager(),
+            policy_engine=policy_engine,
+            audit=audit_logger,
+            interaction_coordinator=coordinator,
+        )
+        return eng, coordinator
+
+    async def test_a_prompt_over_an_open_picker_runs_as_a_turn(
+        self, config, fake_agent, policy_engine, audit_logger, mock_connector
+    ):
+        eng, coordinator = self._dialog_engine(
+            config, fake_agent, policy_engine, audit_logger, mock_connector
+        )
+        dialog = asyncio.create_task(
+            coordinator.handle_question(
+                "chat1", self._picker_question(), native_dialog=True
+            )
+        )
+        await asyncio.sleep(0.01)
+
+        result = await eng.handle_message("user1", "research this", "chat1")
+
+        assert "research this" in result
+        assert (await dialog).behavior == "deny"
+        assert not coordinator.has_pending("chat1")
+
+    async def test_a_reply_to_a_dialog_raised_mid_turn_still_answers_it(
+        self, config, fake_agent, policy_engine, audit_logger, mock_connector
+    ):
+        eng, coordinator = self._dialog_engine(
+            config, fake_agent, policy_engine, audit_logger, mock_connector
+        )
+        eng._executing_chats.add("chat1")
+        dialog = asyncio.create_task(
+            coordinator.handle_question(
+                "chat1", self._picker_question(), native_dialog=True
+            )
+        )
+        await asyncio.sleep(0.01)
+
+        assert await eng.handle_message("user1", "edited", "chat1") == ""
+
+        answers = (await dialog).updated_input["answers"]
+        assert answers == {"Select model": "edited"}
+
+    async def test_a_screen_pick_answers_the_question_about_the_same_dialog(
+        self, config, fake_agent, policy_engine, audit_logger, mock_connector
+    ):
+        eng, coordinator = self._dialog_engine(
+            config, fake_agent, policy_engine, audit_logger, mock_connector
+        )
+        pressed = []
+
+        async def press_screen_choice(session, choices_id, number):
+            pressed.append(number)
+            return "pressed"
+
+        async def capture_screen(session):
+            return "screen"
+
+        fake_agent.screen_choices = lambda s: ("abc", [(1, "Opus 5.6 ✔ Everyday")])
+        fake_agent.press_screen_choice = press_screen_choice
+        fake_agent.capture_screen = capture_screen
+        dialog = asyncio.create_task(
+            coordinator.handle_question(
+                "chat1", self._picker_question(), native_dialog=True
+            )
+        )
+        await asyncio.sleep(0.01)
+
+        await eng.handle_command("user1", "screen", "pick abc 1", "chat1")
+
+        answers = (await dialog).updated_input["answers"]
+        assert answers == {"Select model": "Opus 5.6 ✔      Everyday"}
+        assert pressed == []
+
+        await eng.handle_command("user1", "screen", "pick abc 1", "chat1")
+        assert pressed == [1]
+
     async def test_clear_pending_interactions_unblocks_next_message(
         self, config, fake_agent, policy_engine, audit_logger, mock_connector
     ):

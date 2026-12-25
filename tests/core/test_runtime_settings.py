@@ -143,6 +143,32 @@ class TestResolveScopeSources:
         assert sources["claude_model"] == "directory"
 
 
+class TestSessionOverride:
+    def test_session_beats_workspace_and_directory(self, base_config, tmp_path):
+        ws = Workspace(
+            name="ws-1",
+            directories=[tmp_path],
+            settings=RuntimeSettings(effort="low"),
+        )
+        scopes = {
+            "global_cfg": base_config,
+            "directory": str(tmp_path),
+            "directory_settings": {str(tmp_path): {"effort": "high"}},
+            "workspace": ws,
+            "session_override": RuntimeSettings(effort="xhigh"),
+        }
+        assert resolve_settings(**scopes).effort == "xhigh"
+        assert resolve_scope_sources(**scopes)["effort"] == "session"
+
+    def test_task_beats_session(self, base_config) -> None:
+        settings = resolve_settings(
+            global_cfg=base_config,
+            session_override=RuntimeSettings(effort="xhigh"),
+            task_override=RuntimeSettings(effort="low"),
+        )
+        assert settings.effort == "low"
+
+
 class TestEffortLevels:
     def test_valid_efforts_contains_all_five(self) -> None:
         assert {"low", "medium", "high", "xhigh", "max"} == VALID_EFFORTS

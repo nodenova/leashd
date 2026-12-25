@@ -26,6 +26,7 @@ leashd is controlled entirely from the command line. The `leashd` command manage
 | `leashd browser show` | Show browser settings (backend, headless, profile) |
 | `leashd browser set-backend <backend>` | Switch backend: `auto`, `playwright` or `agent-browser` |
 | `leashd browser headless [on\|off]` | Show or toggle headless mode |
+| `leashd browser auto-approve [on\|off]` | Show or toggle browsing without asking (on by default) |
 | `leashd browser set-profile <path>` | Set browser profile directory for `/web` |
 | `leashd browser clear-profile` | Clear browser profile (use temporary) |
 | `leashd ssh show` | List trusted SSH hosts |
@@ -53,7 +54,7 @@ leashd is controlled entirely from the command line. The `leashd` command manage
 | `leashd webui enable` | Enable WebUI, set API key and port |
 | `leashd webui disable` | Disable WebUI |
 | `leashd webui url` | Print the WebUI URL |
-| `leashd webui tunnel [--provider ...]` | Start a tunnel to expose WebUI publicly (ngrok, cloudflare, tailscale) |
+| `leashd webui tunnel [--provider ...] [--notify-telegram]` | Start a tunnel to expose WebUI publicly (ngrok, cloudflare, tailscale); `--notify-telegram` sends the URL to your Telegram chat |
 | `leashd clean` | Remove all runtime artifacts |
 | `leashd version` | Show version |
 

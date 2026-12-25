@@ -281,9 +281,9 @@ Initialize the Playwright test agents in your project:
 npx playwright init-agents --loop=claude
 ```
 
-### The `/healer` Command
+### How the Healer Works
 
-leashd includes a `/healer` slash command (`.claude/commands/healer.md`) that invokes the healer agent workflow:
+Ask Claude to run the healer agent on a failing suite. It works through these steps:
 
 1. Run the failing test suite with `npx playwright test`
 2. Analyze Playwright trace files for each failure

@@ -86,6 +86,28 @@ class TestSqliteSessionStore:
         finally:
             await store.teardown()
 
+    async def test_effort_persists(self, tmp_path):
+        store = SqliteSessionStore(tmp_path / "test.db")
+        await store.setup()
+        try:
+            await store.save(_make_session(effort="xhigh"))
+            loaded = await store.load("u1", "c1")
+            assert loaded is not None
+            assert loaded.effort == "xhigh"
+        finally:
+            await store.teardown()
+
+    async def test_unknown_stored_effort_loads_as_none(self, tmp_path):
+        store = SqliteSessionStore(tmp_path / "test.db")
+        await store.setup()
+        try:
+            await store.save(_make_session(effort="turbo"))
+            loaded = await store.load("u1", "c1")
+            assert loaded is not None
+            assert loaded.effort is None
+        finally:
+            await store.teardown()
+
     async def test_load_nonexistent(self, tmp_path):
         store = SqliteSessionStore(tmp_path / "test.db")
         await store.setup()

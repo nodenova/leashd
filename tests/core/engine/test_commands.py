@@ -4225,7 +4225,7 @@ class TestNativeCommandPassthrough:
         agent = FakeAgent()
         agent.native_calls = []
 
-        async def run_native_command(session, command_text):
+        async def run_native_command(session, command_text, settings=None):
             agent.native_calls.append((session.session_id, command_text))
             return reply
 
@@ -4805,3 +4805,227 @@ class TestResumeCommand:
 
         assert "another chat" in result
         assert session.agent_resume_token == "test-session-123"
+
+
+class TestEffortCommand:
+    @pytest.fixture(autouse=True)
+    def _no_directory_settings(self, monkeypatch):
+        monkeypatch.setattr(
+            "leashd.config_store.get_all_directory_settings", lambda: {}
+        )
+
+    @staticmethod
+    def _effort_agent(outcome="applied", labels=("low", "medium", "high")):
+        from leashd.agents.runtimes.tmux_session import EffortDrive
+
+        agent = FakeAgent()
+        agent.effort_drives = []
+        agent.native_calls = []
+        agent.live = None
+
+        async def set_effort(session, level):
+            agent.effort_drives.append(level)
+            return EffortDrive(outcome, labels=labels)
+
+        async def run_native_command(session, command_text, settings=None):
+            agent.native_calls.append(command_text)
+            return "forwarded"
+
+        agent.set_effort = set_effort
+        agent.live_effort = lambda session: agent.live
+        agent.run_native_command = run_native_command
+        return agent
+
+    @staticmethod
+    def _engine(config, audit_logger, policy_engine, mock_connector, agent):
+        return Engine(
+            connector=mock_connector,
+            agent=agent,
+            config=config,
+            session_manager=SessionManager(),
+            policy_engine=policy_engine,
+            audit=audit_logger,
+        )
+
+    @staticmethod
+    def _buttons(mock_connector):
+        buttons = mock_connector.sent_messages[-1]["buttons"]
+        return [(b.text, b.callback_data) for row in buttons for b in row]
+
+    async def test_bare_effort_shows_the_level_with_a_button_per_level(
+        self, config, audit_logger, policy_engine, mock_connector
+    ):
+        agent = self._effort_agent()
+        eng = self._engine(config, audit_logger, policy_engine, mock_connector, agent)
+
+        result = await eng.handle_command("user1", "effort", "", "chat1")
+
+        assert result == ""
+        assert (
+            "Reasoning effort: medium (leashd default)"
+            in (mock_connector.sent_messages[-1]["text"])
+        )
+        assert self._buttons(mock_connector) == [
+            ("low", "/effort low"),
+            ("• medium", "/effort medium"),
+            ("high", "/effort high"),
+            ("xhigh", "/effort xhigh"),
+            ("max", "/effort max"),
+        ]
+        assert agent.native_calls == []
+        assert agent.effort_drives == []
+
+    async def test_setting_a_level_drives_the_pane_and_stores_it(
+        self, config, audit_logger, policy_engine, mock_connector
+    ):
+        agent = self._effort_agent()
+        eng = self._engine(config, audit_logger, policy_engine, mock_connector, agent)
+
+        result = await eng.handle_command("user1", "effort", "high", "chat1")
+
+        session = eng.session_manager.get("user1", "chat1")
+        assert session.effort == "high"
+        assert agent.effort_drives == ["high"]
+        assert agent.native_calls == []
+        assert result.startswith(
+            "🧠 Reasoning effort: high (set in this conversation)."
+        )
+        assert "New conversations and /clear start at medium" in result
+        assert eng._resolve_runtime_settings(session).effort == "high"
+
+    async def test_panel_after_a_change_marks_it_and_offers_the_default(
+        self, config, audit_logger, policy_engine, mock_connector
+    ):
+        agent = self._effort_agent()
+        eng = self._engine(config, audit_logger, policy_engine, mock_connector, agent)
+        await eng.handle_command("user1", "effort", "high", "chat1")
+        agent.live = "max"
+
+        await eng.handle_command("user1", "effort", "", "chat1")
+
+        text = mock_connector.sent_messages[-1]["text"]
+        assert "Reasoning effort: high (set in this conversation)" in text
+        assert "Claude's terminal reports: max" in text
+        buttons = self._buttons(mock_connector)
+        assert ("• high", "/effort high") in buttons
+        assert buttons[-1] == ("↺ Default (medium)", "/effort default")
+
+    async def test_default_clears_the_level_and_drives_back(
+        self, config, audit_logger, policy_engine, mock_connector
+    ):
+        agent = self._effort_agent()
+        eng = self._engine(config, audit_logger, policy_engine, mock_connector, agent)
+        await eng.handle_command("user1", "effort", "high", "chat1")
+
+        result = await eng.handle_command("user1", "effort", "default", "chat1")
+
+        assert eng.session_manager.get("user1", "chat1").effort is None
+        assert agent.effort_drives == ["high", "medium"]
+        assert result == "🧠 Reasoning effort: medium (leashd default)."
+
+    async def test_without_a_pane_it_applies_from_the_next_message(
+        self, config, audit_logger, policy_engine, mock_connector
+    ):
+        agent = self._effort_agent(outcome="no_pane")
+        eng = self._engine(config, audit_logger, policy_engine, mock_connector, agent)
+
+        result = await eng.handle_command("user1", "effort", "max", "chat1")
+
+        assert eng.session_manager.get("user1", "chat1").effort == "max"
+        assert "starts at it with your next message" in result
+
+    async def test_runtime_without_a_pane_driver_stores_the_level(
+        self, config, audit_logger, policy_engine, mock_connector
+    ):
+        eng = self._engine(
+            config, audit_logger, policy_engine, mock_connector, FakeAgent()
+        )
+
+        result = await eng.handle_command("user1", "effort", "low", "chat1")
+
+        assert eng.session_manager.get("user1", "chat1").effort == "low"
+        assert "starts at it with your next message" in result
+
+    async def test_a_level_the_model_lacks_changes_nothing(
+        self, config, audit_logger, policy_engine, mock_connector
+    ):
+        agent = self._effort_agent(outcome="unavailable")
+        eng = self._engine(config, audit_logger, policy_engine, mock_connector, agent)
+
+        result = await eng.handle_command("user1", "effort", "xhigh", "chat1")
+
+        assert eng.session_manager.get("user1", "chat1").effort is None
+        assert result == (
+            "Claude does not offer xhigh effort for this model "
+            "(it offers: low, medium, high). Nothing changed."
+        )
+
+    @pytest.mark.parametrize("outcome", ["busy", "not_idle", "not_opened"])
+    async def test_a_drive_that_could_not_run_changes_nothing(
+        self, config, audit_logger, policy_engine, mock_connector, outcome
+    ):
+        agent = self._effort_agent(outcome=outcome)
+        eng = self._engine(config, audit_logger, policy_engine, mock_connector, agent)
+
+        await eng.handle_command("user1", "effort", "high", "chat1")
+
+        assert eng.session_manager.get("user1", "chat1").effort is None
+
+    async def test_an_unconfirmed_drive_keeps_the_level_and_says_so(
+        self, config, audit_logger, policy_engine, mock_connector
+    ):
+        agent = self._effort_agent(outcome="unconfirmed")
+        eng = self._engine(config, audit_logger, policy_engine, mock_connector, agent)
+
+        result = await eng.handle_command("user1", "effort", "high", "chat1")
+
+        assert eng.session_manager.get("user1", "chat1").effort == "high"
+        assert "did not confirm the switch" in result
+
+    async def test_mid_turn_it_reaches_the_running_pane(
+        self, config, audit_logger, policy_engine, mock_connector
+    ):
+        agent = self._effort_agent()
+        eng = self._engine(config, audit_logger, policy_engine, mock_connector, agent)
+        eng._executing_chats.add("chat1")
+
+        result = await eng.handle_command("user1", "effort", "high", "chat1")
+
+        assert "Reasoning effort: high" in result
+        assert agent.effort_drives == ["high"]
+
+    async def test_while_the_pane_is_still_starting_it_is_refused(
+        self, config, audit_logger, policy_engine, mock_connector
+    ):
+        agent = self._effort_agent(outcome="no_pane")
+        eng = self._engine(config, audit_logger, policy_engine, mock_connector, agent)
+        eng._executing_chats.add("chat1")
+
+        result = await eng.handle_command("user1", "effort", "high", "chat1")
+
+        assert result.startswith("⏳ Claude is just taking your message")
+        assert eng.session_manager.get("user1", "chat1").effort is None
+
+    async def test_unknown_level_is_refused(
+        self, config, audit_logger, policy_engine, mock_connector
+    ):
+        agent = self._effort_agent()
+        eng = self._engine(config, audit_logger, policy_engine, mock_connector, agent)
+
+        result = await eng.handle_command("user1", "effort", "turbo", "chat1")
+
+        assert result.startswith("Unknown effort level 'turbo'")
+        assert agent.effort_drives == []
+
+    async def test_clear_returns_to_the_default(
+        self, config, audit_logger, policy_engine, mock_connector
+    ):
+        agent = self._effort_agent()
+        eng = self._engine(config, audit_logger, policy_engine, mock_connector, agent)
+        await eng.handle_command("user1", "effort", "max", "chat1")
+
+        await eng.handle_command("user1", "clear", "", "chat1")
+
+        session = eng.session_manager.get("user1", "chat1")
+        assert session.effort is None
+        assert eng._resolve_runtime_settings(session).effort == "medium"

@@ -2,7 +2,8 @@
 
 Resolution order, highest → lowest:
 
-    task_override > workspace.settings > directory_settings > global_cfg
+    task_override > session_override > workspace.settings > directory_settings
+    > global_cfg
 
 Each scope contributes a ``RuntimeSettings`` with optional fields.  The
 first non-None value walking down the chain wins.
@@ -63,6 +64,7 @@ def resolve_settings(
     directory: str | None = None,
     directory_settings: dict[str, dict[str, Any]] | None = None,
     workspace: Workspace | None = None,
+    session_override: RuntimeSettings | None = None,
     task_override: RuntimeSettings | None = None,
 ) -> RuntimeSettings:
     """Resolve the effective RuntimeSettings for an agent request.
@@ -70,9 +72,10 @@ def resolve_settings(
     Precedence (highest → lowest):
 
         1. ``task_override``
-        2. ``workspace.settings`` (if the workspace carries one)
-        3. ``directory_settings[directory]``
-        4. ``global_cfg`` (effort / claude_model)
+        2. ``session_override`` (what the conversation chose, e.g. ``/effort``)
+        3. ``workspace.settings`` (if the workspace carries one)
+        4. ``directory_settings[directory]``
+        5. ``global_cfg`` (effort / claude_model)
     """
     result = RuntimeSettings(
         effort=global_cfg.effort,
@@ -89,6 +92,9 @@ def resolve_settings(
         if isinstance(ws_settings, RuntimeSettings) and not ws_settings.is_empty():
             result = ws_settings.merge_over(result)
 
+    if session_override is not None and not session_override.is_empty():
+        result = session_override.merge_over(result)
+
     if task_override is not None and not task_override.is_empty():
         result = task_override.merge_over(result)
 
@@ -101,6 +107,7 @@ def resolve_scope_sources(
     directory: str | None = None,
     directory_settings: dict[str, dict[str, Any]] | None = None,
     workspace: Workspace | None = None,
+    session_override: RuntimeSettings | None = None,
     task_override: RuntimeSettings | None = None,
 ) -> dict[str, str]:
     """Report which scope supplies each resolved field.
@@ -118,6 +125,9 @@ def resolve_scope_sources(
     if task_override is not None:
         for f in SETTING_FIELDS:
             _pick(f, "task", getattr(task_override, f))
+    if session_override is not None:
+        for f in SETTING_FIELDS:
+            _pick(f, "session", getattr(session_override, f))
     if workspace is not None:
         ws_settings = getattr(workspace, "settings", None)
         if isinstance(ws_settings, RuntimeSettings):

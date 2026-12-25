@@ -103,12 +103,14 @@ _INTERRUPT_PREFIX = "interrupt:"
 _SESSION_PREFIX = "sess:"
 _SCREEN_PREFIX = "/screen"
 _RESUME_PREFIX = "/resume "
+_EFFORT_PREFIX = "/effort "
 _MENU_PREFIXES = (
     _GIT_PREFIX,
     _DIR_PREFIX,
     _WS_PREFIX,
     _SCREEN_PREFIX,
     _RESUME_PREFIX,
+    _EFFORT_PREFIX,
     f"{_SESSION_PREFIX}kk:",
 )
 _MENU_MEMORY = 64
@@ -170,6 +172,8 @@ def _activity_label(tool_name: str, description: str = "") -> tuple[str, str]:
         return ("🌐", "Browsing")
     if tool_name == "Skill":
         return ("🧩", "Using skill")
+    if tool_name == "Yield":
+        return ("⏳", "Waiting for")
     if tool_name == "Agent":
         lowered = description.lower()
         if any(w in lowered for w in ("plan", "design", "architect")):
@@ -2092,6 +2096,10 @@ class TelegramConnector(BaseConnector):
             await self._handle_resume_callback(query, data)
             return
 
+        if data.startswith(_EFFORT_PREFIX):
+            await self._handle_effort_callback(query, data)
+            return
+
         if data.startswith(_INTERACTION_PREFIX):
             await self._handle_interaction_callback(query, data)
             return
@@ -2462,6 +2470,23 @@ class TelegramConnector(BaseConnector):
                 await query.edit_message_text(result)
         except Exception:
             logger.exception("telegram_resume_callback_error", chat_id=chat_id)
+
+    async def _handle_effort_callback(self, query: CallbackQuery, data: str) -> None:
+        """Route an ``/effort`` panel tap to the command; its reply replaces
+        the panel, so a level is picked once per panel."""
+        if not self._command_handler or not isinstance(query.message, Message):
+            return
+        user_id = str(query.from_user.id) if query.from_user else ""
+        level = data[len(_EFFORT_PREFIX) :].strip()
+        if not user_id or not level:
+            return
+        chat_id = self._router.inbound(str(query.message.chat_id))
+        try:
+            result = await self._command_handler(user_id, "effort", level, chat_id, [])
+            if result:
+                await query.edit_message_text(result)
+        except Exception:
+            logger.exception("telegram_effort_callback_error", chat_id=chat_id)
 
     async def _on_error(
         self, update: object, context: ContextTypes.DEFAULT_TYPE

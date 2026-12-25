@@ -51,6 +51,7 @@ class Session(BaseModel):
     # Per-task RuntimeSettings overlay (populated by the task orchestrator
     # while a task phase is running; engine reads it at dispatch time).
     task_settings_override: dict[str, Any] | None = None
+    effort: str | None = None
     browser_fresh: bool = False
     browser_backend: str | None = None
     web_active: bool = False
@@ -212,6 +213,7 @@ class SessionManager:
         session.plan_origin = None
         session.task_run_id = None
         session.task_settings_override = None
+        session.effort = None
         session.native_auto_allowed = False
         session.browser_fresh = False
         session.browser_backend = None

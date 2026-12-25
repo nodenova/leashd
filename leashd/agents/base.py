@@ -21,6 +21,7 @@ class ToolActivity(BaseModel):
     tool_name: str
     description: str
     agent_name: str | None = None
+    is_update: bool = False
 
 
 class AgentResponse(BaseModel):

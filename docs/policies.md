@@ -138,7 +138,7 @@ A policy that denies `ssh` is not overridden, and a host is never trusted unless
 
 ## Built-In Presets
 
-leashd ships with three policy files in `policies/`:
+leashd ships three presets in `leashd/policies/`, plus the `dev-tools.yaml` overlay described below and `autonomous.yaml`:
 
 ```mermaid
 flowchart TB
@@ -161,7 +161,7 @@ flowchart TB
     subgraph Permissive["permissive.yaml — Trusted Environments"]
         p_deny["DENY: credentials, force push, sudo, curl\|bash, DROP/TRUNCATE"]
         p_allow["ALLOW: agent tools, all reads, all writes, safe bash + npm/pip/python, git add/commit/stash, all browser tools"]
-        p_approval["APPROVAL: git mutations only"]
+        p_approval["APPROVAL: git mutations, rm -rf, privileged browser operations"]
         p_default["Default: require_approval"]
         p_timeout["Timeout: 600s"]
     end
@@ -178,11 +178,24 @@ flowchart TB
 | Git mutations | Approval | Approval | Approval |
 | Browser tools (readonly) | Allow | Approval | Allow |
 | Browser tools (mutation) | Approval | Approval | Allow |
+| Claude in Chrome: read-only (`auto` backend) | Allow | Approval | Allow |
+| Claude in Chrome: browsing | Approval | Approval | Allow |
+| Claude in Chrome: privileged | Approval | Approval | Approval |
 | sudo / curl\|bash | Deny | Deny | Deny |
-| rm -rf | Approval | Approval | Deny |
+| rm -rf | Approval | Deny | Approval |
 | Credential files | Deny | Deny | Deny |
 | Approval timeout | 300s | 120s | 600s |
 | Default action | require_approval | require_approval | require_approval |
+
+### Claude in Chrome tiers
+
+Under the `auto` browser backend, rules can name a whole tier of Claude in Chrome calls: `claude-in-chrome:readonly`, `claude-in-chrome:mutation` or `claude-in-chrome:privileged`. leashd picks the tier from the tool and its input, so a `navigate` to a `javascript:` URL counts as privileged. Other backends ignore these rules. See [which calls fall in each tier](browser-testing.md#claude-in-chrome-auto-backend).
+
+```yaml
+- name: chrome-browsing
+  tools: ["claude-in-chrome:mutation"]
+  action: require_approval
+```
 
 ## Writing Custom Policies
 

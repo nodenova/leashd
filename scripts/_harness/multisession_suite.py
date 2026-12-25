@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import sqlite3
 import subprocess
 import sys
@@ -385,28 +386,30 @@ def setup(*, on: int, slots: int = 2) -> None:
         keep_agent_working(slot(on))
 
 
-WITH_AGENTS = os.environ.get("WITH_AGENTS", "0") == "1"
+WITH_AGENTS = int(os.environ.get("WITH_AGENTS", "0"))
 KEEP_WORKING = (
-    "Use the Agent tool with run_in_background set to true to start ONE "
-    "general-purpose subagent whose whole job is to run the bash command "
-    "`sleep 20` twelve times, as twelve separate calls one after another, and "
-    "then report back the single word IDLED. Do not wait for it: end your turn "
-    "at once by replying exactly 'DELEGATED'. When it reports back, reply with "
-    "exactly one line: 'IDLE AGENT BACK'."
+    "Use the Agent tool with run_in_background set to true to start "
+    "{count} general-purpose subagent(s), all in one message. The whole job of "
+    "each is to run the bash command `sleep 20` twelve times, as twelve "
+    "separate calls one after another, and then report back the single word "
+    "IDLED. Do not wait: end your turn at once by replying exactly "
+    "'DELEGATED'. When one reports back, reply with exactly one line: "
+    "'IDLE AGENT BACK'."
 )
 
 
 def keep_agent_working(chat_id: str) -> None:
-    """Leave a background agent running in the conversation on screen.
+    """Leave ``WITH_AGENTS`` background agents running in the conversation on
+    screen.
 
-    ``WITH_AGENTS=1`` runs every scenario the way the 2026-10-06 leadline
-    session ran: with subagents alive between turns, so the line that says so
-    and the reply they come back with land in the middle of whatever the
-    scenario is checking.
+    Every scenario then runs the way the 2026-10-06 leadline session ran: with
+    subagents alive between turns, so the line that says so and the reply they
+    come back with land in the middle of whatever the scenario is checking.
+    Two or more also grow the list claude draws under its footer.
     """
     before = reply_count(chat_id)
     since_iso = now_iso()
-    msg(KEEP_WORKING)
+    msg(KEEP_WORKING.format(count=WITH_AGENTS))
     wait_turn_done(since_iso, chat_id)
     wait_new_reply(chat_id, before)
     time.sleep(1.5)
@@ -1268,6 +1271,103 @@ def s31() -> None:
     )
 
 
+AGENT_ROW = chr(0x25EF)
+AGENTS_DISMISSED = "AGENTS STOPPED"
+CROWD = 3
+DELEGATE_CROWD = (
+    "First make one Bash call with run_in_background set to true: `sleep 600`. "
+    f"Then use the Agent tool with run_in_background set to true to start {CROWD} "
+    "general-purpose subagents, all in one message. The whole job of each is to "
+    "run the bash command `sleep 20` nine times, as nine separate calls one "
+    "after another, and then report back the single word COUNTED. Do not wait "
+    f"for them: end your turn at once by replying exactly '{DELEGATED}'. When "
+    "one reports back, reply with exactly one line: 'COUNTED BACK'."
+)
+
+
+def _most_agents_listed() -> int:
+    return max(
+        (
+            sum(row.lstrip().startswith(AGENT_ROW) for row in screen.splitlines())
+            for screen in _pane_screens()
+        ),
+        default=0,
+    )
+
+
+@scenario("s37", "a message sent while several background agents run is answered")
+def s37() -> None:
+    """nodenova-website and leadline, 2026-12-23. Claude lists its running
+    subagents under the footer, one row each, and a background shell costs the
+    footer its ``(shift+tab to cycle)`` hint. leashd then looked for the mode
+    line in the last three rows, so with a shell and two agents or more the
+    idle pane read as an open dialog: the message waited 45 seconds, was never
+    typed in, and the chat got "Claude's terminal never reached the prompt".
+    It takes both: agents alone leave the hint in place.
+    """
+    setup(on=1, slots=1)
+    before = reply_count(slot(1))
+    since_iso = now_iso()
+    msg(DELEGATE_CROWD)
+    wait_turn_done(since_iso, slot(1))
+    wait_new_reply(slot(1), before)
+    listed = wait_for(
+        lambda: n if (n := _most_agents_listed()) >= CROWD else 0,
+        30,
+        "claude to list the agents under its footer",
+    )
+    check(listed >= CROWD, f"{listed} agents are listed under the footer")
+    check(
+        not any("shift+tab to cycle" in screen for screen in _pane_screens()),
+        "and the background shell took the footer's hint",
+    )
+
+    for label in ("first", "second"):
+        asked = call_count()
+        before = reply_count(slot(1))
+        asked_iso = now_iso()
+        began = time.time()
+        msg(f"Reply with exactly: PONG {label}. Do not use any tools.")
+        wait_for(
+            lambda a=asked, w=label: (
+                _posted(a, f"PONG {w}") or _posted(a, "never reached the prompt")
+            ),
+            TURN_TIMEOUT,
+            f"an answer to the {label} message",
+        )
+        check(
+            not _posted(asked, "never reached the prompt"),
+            f"the {label} message is not refused",
+        )
+        wait_new_reply(slot(1), before)
+        check(
+            not log_events(asked_iso, "tmux_pane_ready_timeout", "request_failed"),
+            f"and is answered with the agents running ({time.time() - began:.0f}s, "
+            f"{_most_agents_listed()} listed)",
+        )
+
+    start = call_count()
+    cmd("effort")
+    panel, text = effort_panel(start)
+    target = "medium" if "effort: medium" not in text else "high"
+    start = call_count()
+    tap(panel, f"/effort {target}")
+    reply = effort_reply(start, "easoning effort")
+    check(
+        f"Reasoning effort: {target} (set in this conversation)." in reply,
+        f"/effort reaches the pane too: {reply.splitlines()[0]!r}",
+    )
+
+    start = call_count()
+    msg(
+        "Stop every background subagent and shell now with the TaskStop tool, then reply "
+        f"with exactly: {AGENTS_DISMISSED}"
+    )
+    wait_for(
+        lambda: _posted(start, AGENTS_DISMISSED), TURN_TIMEOUT, "the agents to stop"
+    )
+
+
 @scenario("s5", "leaving and returning while the answer is still being written")
 def s5() -> None:
     """Two outcomes, both asserted — whether the turn is still going on return
@@ -1417,6 +1517,287 @@ def s33() -> None:
     check(
         not [t for t in texts(left, ("editMessageText",)) if "witched to" in t],
         "and #2 keeps its directory",
+    )
+
+
+USER_SETTINGS = Path.home() / ".claude" / "settings.json"
+TMUX_SOCKET = (
+    Path(os.environ.get("HARNESS_DIR", "/tmp/leashd_tmux_harness"))
+    / "tmux"
+    / "tmux.sock"
+)
+
+
+def effort_panel(since: int) -> tuple[int, str]:
+    return wait_for(
+        lambda: next(
+            ((m, t) for m, t in buttoned(since) if "Reasoning effort" in t), None
+        ),
+        30,
+        "the /effort panel",
+    )
+
+
+def effort_reply(since: int, needle: str) -> str:
+    return wait_for(
+        lambda: next(
+            (
+                t
+                for t in texts(since, ("sendMessage", "editMessageText"))
+                if needle in t
+            ),
+            None,
+        ),
+        60,
+        f"a reply saying {needle!r}",
+    )
+
+
+def session_id_of(chat_id: str) -> str:
+    return next(
+        str(r["session_id"]) for r in sessions()["slots"] if r["chat_id"] == chat_id
+    )
+
+
+WAIT_LINE = "\u23f3 Waiting for"
+SHORT_WAIT = "short background sleep"
+LONG_WAIT = "long background sleep"
+WAIT_FOR_BOTH = (
+    "Make two Bash calls with run_in_background set to true: first `sleep 40` "
+    f"with the description '{LONG_WAIT}', then `sleep 18` with the description "
+    f"'{SHORT_WAIT}'. Then call the Yield tool to wait, and keep calling Yield "
+    "until BOTH have finished. Do not end your turn before that and write "
+    "nothing in between. Then reply with exactly one word: RESTED"
+)
+
+
+@scenario("s35", "waiting on background work names the work")
+def s35() -> None:
+    """2026-12-22. Claude Code's ``Yield`` tool waits for background work and
+    takes no arguments, so the chat showed a bare "Running:" for minutes.
+    """
+    setup(on=1, slots=1)
+    before = reply_count(slot(1))
+    start = call_count()
+    msg(WAIT_FOR_BOTH)
+    check("RESTED" in wait_new_reply(slot(1), before), "the turn ends after the wait")
+    lines = [
+        re.sub(r"<[^>]+>", "", text)
+        for text in texts(start, ("sendMessage", "editMessageText"))
+    ]
+    waits = [line for line in lines if line.startswith(WAIT_LINE)]
+    check(
+        any(SHORT_WAIT in w and LONG_WAIT in w for w in waits),
+        f"the wait names both commands ({waits!r})",
+    )
+    check(
+        bool(waits) and LONG_WAIT in waits[-1] and SHORT_WAIT not in waits[-1],
+        "and only the one left once the other finishes",
+    )
+    bare = [line for line in lines if re.fullmatch(r"\S+ \w+:?", line.strip())]
+    check(not bare, f"no line is a bare verb ({bare!r})")
+
+
+SAFEGUARDS_PROMPT = os.environ.get("SAFEGUARDS_PROMPT", "")
+
+
+def safeguards_question(since: int) -> int:
+    return wait_for(
+        lambda: next(
+            (m for m, t in buttoned(since) if "safeguards flagged" in t), None
+        ),
+        90,
+        "the safeguards dialog to reach the chat",
+    )
+
+
+@scenario("s36", "a safeguards pause reaches the chat and /effort works after it")
+def s36() -> None:
+    """2026-12-23. A prompt sent over an open ``/model`` picker ran with no
+    turn behind it, Claude's "Session paused" dialog showed only on
+    ``/screen``, and after "Switch to Opus 5.5" every ``/effort`` was refused.
+
+    Needs ``SAFEGUARDS_PROMPT``, a prompt the current model's safeguards flag.
+    """
+    if not SAFEGUARDS_PROMPT:
+        print("    skipped: set SAFEGUARDS_PROMPT")
+        return
+    setup(on=1, slots=1)
+    settings_before = USER_SETTINGS.read_bytes() if USER_SETTINGS.exists() else b""
+
+    start = call_count()
+    cmd("model")
+    wait_for(
+        lambda: next((m for m, t in buttoned(start) if "Your pick" in t), None),
+        60,
+        "the /model picker",
+    )
+    since_iso = now_iso()
+    msg(SAFEGUARDS_PROMPT)
+    question = safeguards_question(start)
+    check(
+        bool(log_events(since_iso, "agent_execute_started")),
+        "the prompt over the open picker runs as a turn",
+    )
+    options = [d for d in button_data(question) if d.startswith("interact:")]
+    check(len(options) == 2, f"both options are buttons ({options!r})")
+
+    since_iso = now_iso()
+    start = call_count()
+    tap(question, options[1])
+    wait_turn_done(since_iso, slot(1), 60)
+    check(
+        any(
+            "Send an edited version" in t
+            for t in texts(start, ("sendMessage", "editMessageText"))
+        ),
+        "editing ends the turn and says what to do next",
+    )
+    check(
+        all(
+            SAFEGUARDS_PROMPT[:30] not in s.rpartition("\u276f")[2]
+            for s in _pane_screens()
+        ),
+        "the flagged prompt is gone from the composer",
+    )
+    before = reply_count(slot(1))
+    msg("Reply with exactly one word: pong")
+    check(
+        "pong" in wait_new_reply(slot(1), before).lower(),
+        "the next message is answered on its own",
+    )
+
+    start = call_count()
+    msg(SAFEGUARDS_PROMPT)
+    question = safeguards_question(start)
+    tap(question, button_data(question)[0])
+    wait_for(
+        lambda: any("switched to" in s for s in _pane_screens()),
+        30,
+        "claude to go on with the other model",
+    )
+    since_iso = now_iso()
+    start = call_count()
+    cmd("effort", "xhigh")
+    reply = effort_reply(start, "Reasoning effort:")
+    check("xhigh (set in this conversation)" in reply, f"mid-turn /effort: {reply!r}")
+    drives = log_events(since_iso, "tmux_effort_set")
+    check(
+        bool(drives) and drives[-1].get("confirmed") is True,
+        f"claude confirmed it: {drives[-1] if drives else None}",
+    )
+    check(sessions()["slots"][0]["busy"], "and the turn is still running")
+    settings_after = USER_SETTINGS.read_bytes() if USER_SETTINGS.exists() else b""
+    check(settings_after == settings_before, "~/.claude/settings.json is untouched")
+    cmd("stop")
+
+
+@scenario("s34", "/effort changes the live pane for one conversation only")
+def s34() -> None:
+    """Claude 2.1.353 saves ``/effort <level>`` and the slider's Enter as the
+    user's default in ``~/.claude/settings.json``. leashd's ``/effort`` must
+    move the live pane for this conversation alone, leave that file and the
+    other conversation untouched, and keep the level when the pane respawns.
+    """
+    setup(on=1, slots=2)
+    since_iso = now_iso()
+    msg("Reply with exactly one word: ready")
+    wait_turn_done(since_iso, slot(1))
+    settings_before = USER_SETTINGS.read_bytes() if USER_SETTINGS.exists() else b""
+
+    start = call_count()
+    cmd("effort")
+    panel, text = effort_panel(start)
+    data = button_data(panel)
+    check(
+        [d for d in data if d.startswith("/effort ")][:5]
+        == [f"/effort {lvl}" for lvl in ("low", "medium", "high", "xhigh", "max")],
+        f"the panel offers every level: {text.splitlines()[0]!r}",
+    )
+    target = "medium" if "effort: medium" not in text else "high"
+
+    start = call_count()
+    since_iso = now_iso()
+    tap(panel, f"/effort {target}")
+    reply = effort_reply(start, "Reasoning effort:")
+    check(
+        f"Reasoning effort: {target} (set in this conversation)." in reply,
+        f"the tap sets {target}: {reply.splitlines()[0]!r}",
+    )
+    drives = log_events(since_iso, "tmux_effort_set")
+    check(
+        bool(drives) and drives[-1].get("confirmed") is True,
+        f"claude confirmed the slider drive: {drives[-1] if drives else None}",
+    )
+    check(
+        drives[-1].get("status_line_effort") == target,
+        f"claude's statusLine reports {target}",
+    )
+    settings_after = USER_SETTINGS.read_bytes() if USER_SETTINGS.exists() else b""
+    check(settings_after == settings_before, "~/.claude/settings.json is untouched")
+
+    start = call_count()
+    cmd("effort")
+    _, text = effort_panel(start)
+    check(
+        f"effort: {target} (set in this conversation)" in text
+        and "terminal reports" not in text,
+        "the panel shows the level and the pane agrees",
+    )
+
+    since_iso = now_iso()
+    msg("Reply with exactly one word: pong")
+    done = wait_turn_done(since_iso, slot(1))
+    check(done.get("response_length", 0) > 0, "the pane still answers afterwards")
+
+    cmd("session", "2")
+    wait_foreground(slot(2))
+    start = call_count()
+    cmd("effort")
+    _, text = effort_panel(start)
+    check(
+        f"effort: {target} (" not in text,
+        f"#2 keeps its own level: {text.splitlines()[0]!r}",
+    )
+    cmd("session", "1")
+    wait_foreground(slot(1))
+
+    subprocess.run(
+        [
+            "tmux",
+            "-S",
+            str(TMUX_SOCKET),
+            "kill-session",
+            "-t",
+            f"leashd_{session_id_of(slot(1))}",
+        ],
+        check=False,
+    )
+    time.sleep(2)
+    since_iso = now_iso()
+    msg("Reply with exactly one word: again")
+    wait_turn_done(since_iso, slot(1))
+    spawns = log_events(since_iso, "tmux_session_spawned")
+    check(
+        bool(spawns) and spawns[-1].get("effort") == target,
+        f"the respawned pane starts at {target}: "
+        f"{spawns[-1].get('effort') if spawns else None}",
+    )
+    start = call_count()
+    cmd("effort")
+    _, text = effort_panel(start)
+    check("terminal reports" not in text, "and claude runs at it")
+
+    start = call_count()
+    cmd("effort", "default")
+    reply = effort_reply(start, "Reasoning effort:")
+    check(
+        "(set in this conversation)" not in reply,
+        f"default goes back to the configured level: {reply!r}",
+    )
+    settings_after = USER_SETTINGS.read_bytes() if USER_SETTINGS.exists() else b""
+    check(
+        settings_after == settings_before, "~/.claude/settings.json is still untouched"
     )
 
 
@@ -2119,6 +2500,10 @@ ORDER = [
     "s31",
     "s32",
     "s33",
+    "s34",
+    "s35",
+    "s36",
+    "s37",
     "s17",
     "s6",
     "s7",

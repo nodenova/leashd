@@ -256,10 +256,10 @@ LEASHD_LOG_BACKUP_COUNT=5
 
 ## Scoped settings (effort and model)
 
-`effort` and `claude_model` can be overridden at four scopes. Higher-precedence scopes win:
+`effort` and `claude_model` can be overridden at several scopes. Higher-precedence scopes win:
 
 ```
-task override  >  workspace.settings  >  directory_settings[<path>]  >  global
+task override  >  conversation (/effort)  >  workspace.settings  >  directory_settings[<path>]  >  global
 ```
 
 Any field may be unset at any scope — the resolver walks down the chain until a value is found and falls back to the global default (`effort="medium"`, `claude_model` → the CLI's `opus` alias).
@@ -286,6 +286,10 @@ leashd effort clear --dir /path
 leashd model  clear --workspace my-saas
 ```
 
+### Per-conversation (effort only)
+
+`/effort high` in chat sets the level for that conversation, and `/effort` alone shows a button per level. It survives daemon restarts. `/effort default` or `/clear` goes back to the configured level.
+
 ### Per-task
 
 `/task` accepts inline flags before the description:
@@ -301,6 +305,7 @@ The resulting `RuntimeSettings` is persisted on `TaskRun.settings_override` so i
 - Global: top-level `effort:` and `claude_model:` in `~/.leashd/config.yaml`.
 - Per-directory: `directory_settings:` map in `~/.leashd/config.yaml`, keyed by absolute path.
 - Per-workspace: `settings:` block under each workspace in `~/.leashd/workspaces.yaml`.
+- Per-conversation: `effort` column in the SQLite `sessions` table.
 - Per-task: `settings_override` column in the SQLite `task_runs` table.
 
 ### Model notes

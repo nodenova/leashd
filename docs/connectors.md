@@ -65,7 +65,7 @@ Buttons are passed as a list of rows (`list[list[InlineButton]]`), where each in
 
 ## Handler Registration
 
-The engine wires itself to the connector through five handler setters. These are called during `Engine.__init__()`:
+The engine wires itself to the connector through eight handler setters. These are called during `Engine.__init__()`:
 
 | Method | Signature | Purpose |
 |---|---|---|
@@ -74,6 +74,9 @@ The engine wires itself to the connector through five handler setters. These are
 | `set_interaction_resolver()` | `(interaction_id, answer) -> bool` | Called when a user answers a question |
 | `set_auto_approve_handler()` | `(chat_id, tool_name) -> None` | Called when a user requests auto-approve for a tool |
 | `set_command_handler()` | `(user_id, command, args, chat_id) -> str` | Called when a user issues a slash command |
+| `set_git_handler()` | see `connectors/base.py` | Called when a user taps a `/git` button |
+| `set_interrupt_resolver()` | see `connectors/base.py` | Called when a user answers an interrupt prompt |
+| `set_session_title_resolver()` | see `connectors/base.py` | Looks up a conversation's name for notices |
 
 ## Message Flow
 

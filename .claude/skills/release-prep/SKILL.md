@@ -116,7 +116,7 @@ The release must pass the GitHub pipeline, so run what CI runs, not just `make c
 uv run ruff format --check .
 uv run ruff check .
 uv run mypy leashd/
-uv run pytest tests/ -m "not e2e" --cov=leashd --cov-fail-under=89 --cov-report=term-missing
+uv run pytest tests/ -m "not e2e" -n auto --maxprocesses 4 --dist worksteal --cov=leashd --cov-fail-under=89 --cov-report=term-missing
 uv run pytest tests/ -m e2e -v
 uv build --out-dir <scratchpad>/dist && uvx twine check <scratchpad>/dist/*
 ```

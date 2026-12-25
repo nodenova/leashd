@@ -70,8 +70,10 @@ from leashd.core.file_delivery import (
 from leashd.core.interactions import PlanReviewDecision
 from leashd.core.message_logger import MessageLogger
 from leashd.core.runtime_settings import (
+    EFFORT_LEVELS,
     VALID_EFFORTS,
     RuntimeSettings,
+    resolve_scope_sources,
     resolve_settings,
 )
 from leashd.core.safety.audit import AuditLogger
@@ -180,6 +182,29 @@ _FOLLOWUP_UNREAD_NOTICE = (
 )
 _BROWSER_SHUTDOWN_POLLS = 10
 _SCREEN_SETTLE_SECONDS = 0.6
+_EFFORT_RESET_WORDS = frozenset({"default", "reset", "clear"})
+_EFFORT_SOURCE_LABELS = {
+    "session": "set in this conversation",
+    "task": "pinned by the running /task",
+    "workspace": "workspace default",
+    "directory": "directory default",
+    "global": "leashd default",
+}
+_EFFORT_REFUSALS = {
+    "busy": ("⏳ Claude is just taking your message. Try again in a few seconds."),
+    "not_idle": (
+        "Claude's terminal is not at the prompt (a dialog may be open). "
+        "Check /screen and resolve it first."
+    ),
+    "not_opened": (
+        "Claude's effort slider did not open, so nothing changed. "
+        "Check /screen and try again."
+    ),
+    "no_session_scope": (
+        "Claude only offered to save this level as your default for every "
+        "session, so leashd left it unchanged."
+    ),
+}
 _SCREEN_BUTTON_CHARS = 48
 _BROWSER_SHUTDOWN_POLL_SECONDS = 0.3
 
@@ -503,9 +528,10 @@ class _StreamingResponder:
                 await self._connector.close_agent_group(self._chat_id)
             return
 
-        self._tool_counts[activity.tool_name] = (
-            self._tool_counts.get(activity.tool_name, 0) + 1
-        )
+        if not activity.is_update:
+            self._tool_counts[activity.tool_name] = (
+                self._tool_counts.get(activity.tool_name, 0) + 1
+            )
         self._current_activity = activity
         if not self._active:
             return
@@ -1328,6 +1354,7 @@ class Engine:
                 )
                 return ""
 
+        await self._withdraw_idle_native_dialog(chat_id)
         if self.interaction_coordinator and self.interaction_coordinator.has_pending(
             chat_id
         ):
@@ -1975,8 +2002,10 @@ class Engine:
             )
             raise
 
-    def _resolve_runtime_settings(self, session: Session) -> RuntimeSettings:
-        """Merge global → dir → workspace → task overlays for this session.
+    def _runtime_setting_scopes(
+        self, session: Session, *, with_session: bool = True
+    ) -> dict[str, Any]:
+        """The scopes ``resolve_settings`` stacks for this session.
 
         Re-reads ``directory_settings`` from the YAML on each request so
         ``leashd effort set --dir`` changes take effect without a daemon
@@ -1985,7 +2014,6 @@ class Engine:
         """
         from leashd.config_store import get_all_directory_settings
 
-        directory_settings = get_all_directory_settings()
         workspace = None
         if session.workspace_name:
             workspace = self._workspaces.get(session.workspace_name)
@@ -1997,13 +2025,31 @@ class Engine:
                 )
             except Exception as exc:  # pragma: no cover — defensive
                 logger.warning("task_settings_override_invalid", error=str(exc))
-        return resolve_settings(
-            global_cfg=self.config,
-            directory=session.working_directory,
-            directory_settings=directory_settings,
-            workspace=workspace,
-            task_override=task_override,
-        )
+        session_override = None
+        if with_session and session.effort in VALID_EFFORTS:
+            session_override = RuntimeSettings.model_validate(
+                {"effort": session.effort}
+            )
+        return {
+            "global_cfg": self.config,
+            "directory": session.working_directory,
+            "directory_settings": get_all_directory_settings(),
+            "workspace": workspace,
+            "session_override": session_override,
+            "task_override": task_override,
+        }
+
+    def _resolve_runtime_settings(self, session: Session) -> RuntimeSettings:
+        """Merge global → dir → workspace → session → task overlays."""
+        return resolve_settings(**self._runtime_setting_scopes(session))
+
+    def _effort_with_source(
+        self, session: Session, *, with_session: bool = True
+    ) -> tuple[str | None, str]:
+        scopes = self._runtime_setting_scopes(session, with_session=with_session)
+        effort = resolve_settings(**scopes).effort
+        source = resolve_scope_sources(**scopes).get("effort", "global")
+        return effort, _EFFORT_SOURCE_LABELS.get(source, source)
 
     async def _execute_agent_with_timeout(
         self,
@@ -2149,6 +2195,20 @@ class Engine:
             attachments=attachments or [],
         )
         return await self.middleware_chain.run(ctx, self.handle_message_ctx)  # type: ignore[union-attr]
+
+    async def _withdraw_idle_native_dialog(self, chat_id: str) -> None:
+        """Let go of a terminal dialog the user left open between turns.
+
+        A ``/model`` picker nobody answered took the next prompt as its
+        answer. The runtime closed the picker and typed the prompt into the
+        pane, so claude worked on it with no turn behind it: nothing streamed,
+        the chat did not count as busy and ``/effort`` said a dialog was open.
+        """
+        if (
+            self.interaction_coordinator is not None
+            and chat_id not in self._executing_chats
+        ):
+            await self.interaction_coordinator.withdraw_native_dialog(chat_id)
 
     async def handle_message_ctx(self, ctx: MessageContext) -> str:
         """Adapter for middleware chain — delegates to handle_message."""
@@ -2498,6 +2558,9 @@ class Engine:
         if command == "file":
             return await self._handle_file_command(session, chat_id, args)
 
+        if command == "effort":
+            return await self._handle_effort_command(session, chat_id, args)
+
         forwarded = await self._forward_native_command(session, command, args, chat_id)
         if forwarded is not None:
             return forwarded
@@ -2639,6 +2702,42 @@ class Engine:
                 "\U0001f4ce Could not send:\n" + "\n".join(f"• {e}" for e in errors),
             )
 
+    async def _pick_screen_choice(
+        self, session: Session, choices_id: str, number: int
+    ) -> str | None:
+        """Pick an option seen on ``/screen``.
+
+        When the chat holds a question about the same dialog the pick answers
+        it. Pressing the pane directly would close the dialog and leave the
+        question waiting, with the turn blocked on it.
+        """
+        on_screen = self.agent.screen_choices(session)  # type: ignore[attr-defined]
+        if self.interaction_coordinator is not None and on_screen is not None:
+            current_id, choices = on_screen
+            label = dict(choices).get(number)
+            if (
+                current_id == choices_id
+                and label is not None
+                and await self.interaction_coordinator.answer_native_dialog(
+                    session.chat_id, label
+                )
+            ):
+                return str(label)
+        picked: str | None = await self.agent.press_screen_choice(  # type: ignore[attr-defined]
+            session, choices_id, number
+        )
+        return picked
+
+    async def _escape_screen(self, session: Session) -> bool:
+        if (
+            self.interaction_coordinator is not None
+            and await self.interaction_coordinator.withdraw_native_dialog(
+                session.chat_id
+            )
+        ):
+            return True
+        return bool(self.agent.press_screen_escape(session))  # type: ignore[attr-defined]
+
     async def _handle_screen_command(
         self, session: Session, args: str, chat_id: str
     ) -> str:
@@ -2670,7 +2769,7 @@ class Engine:
         elif verb == "pick" and hasattr(self.agent, "press_screen_choice"):
             choices_id, _, number = prompt_id.strip().partition(" ")
             picked = (
-                await self.agent.press_screen_choice(session, choices_id, int(number))
+                await self._pick_screen_choice(session, choices_id, int(number))
                 if number.strip().isdigit()
                 else None
             )
@@ -2680,7 +2779,7 @@ class Engine:
             else:
                 header = "Those options are no longer on screen. The screen now:\n\n"
         elif verb == "esc" and hasattr(self.agent, "press_screen_escape"):
-            if self.agent.press_screen_escape(session):
+            if await self._escape_screen(session):
                 header = "⎋ Pressed Esc.\n\n"
                 await asyncio.sleep(_SCREEN_SETTLE_SECONDS)
             else:
@@ -2737,6 +2836,108 @@ class Engine:
         self._bury_chat_stream_tail(chat_id)
         return ""
 
+    async def _handle_effort_command(
+        self, session: Session, chat_id: str, args: str
+    ) -> str:
+        """``/effort`` — show or change this conversation's reasoning effort.
+
+        The level belongs to the conversation: it is stored on the session,
+        reaches claude as ``--effort`` whenever its pane (re)spawns, and a live
+        pane is moved to it through claude's slider for that claude session
+        only. Claude's own ``/effort <level>`` would save it as the user's
+        default for every terminal session, so it is never typed.
+        """
+        choice = args.strip().lower()
+        if not choice:
+            return await self._send_effort_panel(session, chat_id)
+        if choice not in VALID_EFFORTS and choice not in _EFFORT_RESET_WORDS:
+            return (
+                f"Unknown effort level '{choice}'. "
+                f"Use one of: {', '.join(EFFORT_LEVELS)}, or default."
+            )
+        await self._withdraw_idle_native_dialog(chat_id)
+        previous = session.effort
+        session.effort = None if choice in _EFFORT_RESET_WORDS else choice
+        target, source = self._effort_with_source(session)
+        setter = getattr(self.agent, "set_effort", None)
+        drive = (
+            await setter(session, target)
+            if setter is not None and target is not None
+            else None
+        )
+        outcome = drive.outcome if drive is not None else "no_pane"
+        if outcome == "no_pane" and chat_id in self._executing_chats:
+            outcome = "busy"
+        logger.info(
+            "effort_command",
+            chat_id=chat_id,
+            session_id=session.session_id,
+            requested=choice,
+            target=target,
+            outcome=outcome,
+        )
+        if outcome in _EFFORT_REFUSALS or outcome == "unavailable":
+            session.effort = previous
+            if outcome != "unavailable":
+                return _EFFORT_REFUSALS[outcome]
+            offered = ", ".join(drive.labels) if drive is not None else ""
+            return (
+                f"Claude does not offer {target} effort for this model "
+                f"(it offers: {offered}). Nothing changed."
+            )
+        await self.session_manager.save(session)
+        level_line = f"🧠 Reasoning effort: {target or 'Claude default'} ({source})."
+        if outcome == "no_pane":
+            level_line += " Claude starts at it with your next message."
+        elif outcome == "unconfirmed":
+            level_line += (
+                " Claude did not confirm the switch on its terminal: check "
+                "/screen. The level still applies whenever its pane restarts."
+            )
+        return level_line + self._effort_default_note(session)
+
+    def _effort_default_note(self, session: Session) -> str:
+        if session.effort is None:
+            return ""
+        default, source = self._effort_with_source(session, with_session=False)
+        return (
+            f"\n\nNew conversations and /clear start at {default or 'Claude default'} "
+            f"({source}). `leashd effort set <level>` changes that."
+        )
+
+    async def _send_effort_panel(self, session: Session, chat_id: str) -> str:
+        effort, source = self._effort_with_source(session)
+        lines = [f"🧠 Reasoning effort: {effort or 'Claude default'} ({source})"]
+        live_effort = getattr(self.agent, "live_effort", None)
+        live = live_effort(session) if live_effort is not None else None
+        if live and live != effort:
+            lines.append(f"Claude's terminal reports: {live}")
+        lines.append("Pick a level for this conversation:")
+        buttons = [
+            [
+                InlineButton(
+                    text=f"• {level}" if level == effort else level,
+                    callback_data=f"/effort {level}",
+                )
+                for level in EFFORT_LEVELS
+            ]
+        ]
+        if session.effort is not None:
+            default, _ = self._effort_with_source(session, with_session=False)
+            buttons.append(
+                [
+                    InlineButton(
+                        text=f"↺ Default ({default or 'Claude default'})",
+                        callback_data="/effort default",
+                    )
+                ]
+            )
+        if self.connector is None:
+            return "\n".join(lines[:-1])
+        await self.connector.send_message(chat_id, "\n".join(lines), buttons=buttons)
+        self._bury_chat_stream_tail(chat_id)
+        return ""
+
     async def _forward_native_command(
         self, session: Session, command: str, args: str, chat_id: str
     ) -> str | None:
@@ -2760,7 +2961,13 @@ class Engine:
             session_id=session.session_id,
         )
         try:
-            return str(await runner(session, command_text))
+            return str(
+                await runner(
+                    session,
+                    command_text,
+                    settings=self._resolve_runtime_settings(session),
+                )
+            )
         except AgentError as e:
             return f"Could not forward /{command} to claude: {e}"
 

@@ -2027,6 +2027,7 @@ class TestSendActivity:
             ("Agent", "Explore project structure", "🔍 Searching:"),
             ("Agent", "Design implementation plan", "🧠 Thinking:"),
             ("Skill", "linkedin-writer", "🧩 Using skill:"),
+            ("Yield", "Watch rebuild", "⏳ Waiting for: <code>Watch rebuild"),
             ("UnknownTool", "something", "⏳ Running:"),
             ("mcp__leadline__edit_reply", "leadline · edit_reply", "⏳ Running:"),
         ],
@@ -2707,6 +2708,29 @@ class TestResumeCallback:
 
         handler.assert_awaited_once_with("42", "resume", uuid, "99", [])
         update.callback_query.edit_message_text.assert_awaited_once_with("Resumed it")
+
+
+class TestEffortCallback:
+    @pytest.mark.parametrize("level", ["high", "default"])
+    async def test_routes_the_picked_level_and_replaces_the_panel(
+        self, connector, level
+    ):
+        connector._app = _make_mock_app()
+        handler = AsyncMock(return_value="🧠 Reasoning effort: high")
+        connector.set_command_handler(handler)
+
+        update = _make_callback_update(f"/effort {level}")
+        update.callback_query.from_user = MagicMock(id=42)
+        update.callback_query.message = MagicMock(
+            spec=Message, chat_id=99, message_id=555
+        )
+
+        await connector._on_callback_query(update, MagicMock())
+
+        handler.assert_awaited_once_with("42", "effort", level, "99", [])
+        update.callback_query.edit_message_text.assert_awaited_once_with(
+            "🧠 Reasoning effort: high"
+        )
 
 
 class TestDirCallback:

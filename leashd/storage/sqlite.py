@@ -8,6 +8,7 @@ import aiosqlite
 import structlog
 
 from leashd.core.chat_sessions import SLOT_SEPARATOR
+from leashd.core.runtime_settings import VALID_EFFORTS
 from leashd.core.session import SESSION_MODES, Session
 from leashd.exceptions import StorageError
 
@@ -142,6 +143,8 @@ class SqliteSessionStore:
                 await self._db.execute(
                     "ALTER TABLE sessions ADD COLUMN is_foreground INTEGER DEFAULT 0"
                 )
+            if "effort" not in existing:
+                await self._db.execute("ALTER TABLE sessions ADD COLUMN effort TEXT")
             # Rename claude_session_id → agent_resume_token for existing DBs
             if "claude_session_id" in existing and "agent_resume_token" not in existing:
                 await self._db.execute(
@@ -188,8 +191,9 @@ class SqliteSessionStore:
                (user_id, chat_id, session_id, working_directory,
                 agent_resume_token, resumable_token, created_at, last_used,
                 total_cost, message_count, is_active, is_foreground,
-                workspace_name, mode, mode_instruction, task_run_id, title)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                workspace_name, mode, mode_instruction, task_run_id, title,
+                effort)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
             (
                 session.user_id,
                 session.chat_id,
@@ -208,6 +212,7 @@ class SqliteSessionStore:
                 session.mode_instruction,
                 session.task_run_id,
                 session.title,
+                session.effort,
             ),
         )
         await self._db.commit()
@@ -314,6 +319,9 @@ class SqliteSessionStore:
             else None,
             task_run_id=row["task_run_id"] if "task_run_id" in keys else None,
             title=row["title"] if "title" in keys else None,
+            effort=row["effort"]
+            if "effort" in keys and row["effort"] in VALID_EFFORTS
+            else None,
         )
 
     async def save_message(

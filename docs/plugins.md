@@ -172,7 +172,7 @@ See [Browser Testing](browser-testing.md) for the full browser testing guide.
 |---|---|
 | Subscribes to | `COMMAND_WEB`, `CONFIG_RELOADED` |
 | Emits | `WEB_STARTED` |
-| Auto-approves | All 28 browser tools, agent-browser commands, Write, Edit, Skill |
+| Auto-approves | All 28 browser tools, agent-browser commands, Claude in Chrome browsing (not its privileged tools), Write, Edit, Skill |
 
 The plugin parses `/web` command arguments (recipe name, `--topic`, `--url`, `--fresh`, `--resume`), loads the matching playbook, builds the system prompt, and activates web mode on the session.
 

@@ -7,8 +7,9 @@ from types import SimpleNamespace
 
 import pytest
 
-from leashd.agents.runtimes.tmux import EFFORT_SCOPE_NOTE, TmuxAgent
+from leashd.agents.runtimes.tmux import TmuxAgent
 from leashd.agents.runtimes.tmux_session import (
+    EffortDrive,
     PolicyBlock,
     TmuxClaudeSession,
     TmuxTurn,
@@ -109,6 +110,9 @@ class FakeCS:
         self._was_interrupted = False
         self._stream_text_on_submit = False
         self.last_model = None
+        self.last_effort: str | None = None
+        self.effort_drive_active = False
+        self.safeguards_drive_active = False
         self.answer_drive_active = False
         self.regate_active = False
         # Screen the liveness poll reads for the unattended-dialog watchdog.
@@ -270,6 +274,10 @@ class FakeTSM:
 
     def pending_human_kind(self, chat_id):
         return "approval"
+
+    async def set_effort(self, cs, level):
+        self.effort_drives = [*getattr(self, "effort_drives", []), level]
+        return EffortDrive("applied", labels=("low", "medium", "high"))
 
     def last_approval_approved(self, chat_id):
         return None
@@ -2147,20 +2155,157 @@ async def test_run_native_command_spawns_types_and_snapshots(tmp_path, monkeypat
     assert "Select model" in out
 
 
-async def test_run_native_command_effort_says_the_level_is_session_only(
-    tmp_path, monkeypatch
-):
-    monkeypatch.setattr("leashd.agents.runtimes.tmux.NATIVE_COMMAND_RENDER_POLL", 0.0)
+async def test_set_effort_without_a_pane_leaves_it_to_the_spawn(tmp_path):
+    tsm = FakeTSM(FakeCS())
+    agent = _agent(_cfg(tmp_path), tsm)
+
+    drive = await agent.set_effort(_session(tmp_path), "high")
+
+    assert drive.outcome == "no_pane"
+    assert tsm.spawned is False
+    assert not hasattr(tsm, "effort_drives")
+
+
+async def test_set_effort_drives_an_idle_pane(tmp_path):
     cs = FakeCS()
     cs._idle_at_composer = True
-    cs._complete_on_enter = False
-    cs.capture = lambda: "\n  ⎿  Set effort level to high (this session only)\n"
+    tsm = FakeTSM(cs)
+    tsm.spawned = True
+    agent = _agent(_cfg(tmp_path), tsm)
+
+    drive = await agent.set_effort(_session(tmp_path), "high")
+
+    assert drive.outcome == "applied"
+    assert tsm.effort_drives == ["high"]
+
+
+async def test_set_effort_skips_the_slider_when_claude_already_runs_at_the_level(
+    tmp_path,
+):
+    cs = FakeCS()
+    cs._idle_at_composer = True
+    cs.last_effort = "high"
+    tsm = FakeTSM(cs)
+    tsm.spawned = True
+    agent = _agent(_cfg(tmp_path), tsm)
+
+    drive = await agent.set_effort(_session(tmp_path), "high")
+
+    assert drive.outcome == "applied"
+    assert not hasattr(tsm, "effort_drives")
+
+
+async def test_set_effort_leaves_a_busy_pane_alone(tmp_path):
+    cs = FakeCS()
+    cs._idle_at_composer = True
+    tsm = FakeTSM(cs)
+    tsm.spawned = True
+    cs.begin_turn(on_text_chunk=None, on_tool_activity=None)
+    agent = _agent(_cfg(tmp_path), tsm)
+
+    drive = await agent.set_effort(_session(tmp_path), "high")
+
+    assert drive.outcome == "busy"
+    assert cs.sent == []
+
+
+async def test_set_effort_reaches_a_running_response(tmp_path):
+    cs = FakeCS()
+    cs.running_response = True
+    tsm = FakeTSM(cs)
+    tsm.spawned = True
+    cs.begin_turn(on_text_chunk=None, on_tool_activity=None)
+    agent = _agent(_cfg(tmp_path), tsm)
+
+    drive = await agent.set_effort(_session(tmp_path), "xhigh")
+
+    assert drive.outcome == "applied"
+    assert tsm.effort_drives == ["xhigh"]
+
+
+@pytest.mark.parametrize(
+    ("attribute", "outcome"),
+    [("followup_injecting", "busy"), ("dedicated_selector", "not_idle")],
+)
+async def test_set_effort_keeps_off_a_running_pane_something_else_is_typing_into(
+    tmp_path, attribute, outcome
+):
+    cs = FakeCS()
+    cs.running_response = True
+    setattr(cs, attribute, True)
+    tsm = FakeTSM(cs)
+    tsm.spawned = True
+    agent = _agent(_cfg(tmp_path), tsm)
+
+    drive = await agent.set_effort(_session(tmp_path), "xhigh")
+
+    assert drive.outcome == outcome
+    assert not hasattr(tsm, "effort_drives")
+
+
+async def test_set_effort_waits_for_the_model_switch_it_follows(tmp_path, monkeypatch):
+    monkeypatch.setattr("leashd.agents.runtimes.tmux.EFFORT_DRIVE_WAIT_POLL", 0.01)
+    cs = FakeCS()
+    cs.running_response = True
+    cs.safeguards_drive_active = True
+    tsm = FakeTSM(cs)
+    tsm.spawned = True
+    agent = _agent(_cfg(tmp_path), tsm)
+
+    async def finish_drive():
+        await asyncio.sleep(0.05)
+        assert not hasattr(tsm, "effort_drives")
+        cs.safeguards_drive_active = False
+
+    finisher = asyncio.create_task(finish_drive())
+    drive = await agent.set_effort(_session(tmp_path), "xhigh")
+    await finisher
+
+    assert drive.outcome == "applied"
+    assert tsm.effort_drives == ["xhigh"]
+
+
+async def test_set_effort_leaves_a_pane_off_its_composer_alone(tmp_path, monkeypatch):
+    monkeypatch.setattr("leashd.agents.runtimes.tmux.NATIVE_COMMAND_IDLE_TIMEOUT", 0.0)
+    cs = FakeCS()
+    cs._idle_at_composer = False
+    tsm = FakeTSM(cs)
+    tsm.spawned = True
+    agent = _agent(_cfg(tmp_path), tsm)
+
+    drive = await agent.set_effort(_session(tmp_path), "high")
+
+    assert drive.outcome == "not_idle"
+    assert not hasattr(tsm, "effort_drives")
+
+
+def test_live_effort_is_the_status_line_level(tmp_path):
+    cs = FakeCS()
+    cs.last_effort = "xhigh"
+    tsm = FakeTSM(cs)
+    agent = _agent(_cfg(tmp_path), tsm)
+    assert agent.live_effort(_session(tmp_path)) is None
+    tsm.spawned = True
+    assert agent.live_effort(_session(tmp_path)) == "xhigh"
+
+
+@pytest.mark.parametrize("drive", ["effort_drive_active", "safeguards_drive_active"])
+async def test_execute_waits_for_a_pane_drive_to_finish(tmp_path, monkeypatch, drive):
+    monkeypatch.setattr("leashd.agents.runtimes.tmux.EFFORT_DRIVE_WAIT_POLL", 0.01)
+    cs = FakeCS()
+    setattr(cs, drive, True)
     agent = _agent(_cfg(tmp_path), FakeTSM(cs))
 
-    out = await agent.run_native_command(_session(tmp_path), "/effort high")
+    async def finish_drive():
+        await asyncio.sleep(0.05)
+        assert cs.sent == []
+        setattr(cs, drive, False)
 
-    assert ("/effort high", True) in cs.sent
-    assert out.endswith(EFFORT_SCOPE_NOTE)
+    finisher = asyncio.create_task(finish_drive())
+    await agent.execute("hi", _session(tmp_path))
+    await finisher
+
+    assert cs.sent
 
 
 async def test_run_native_command_refuses_mid_turn(tmp_path):
@@ -2253,6 +2398,120 @@ def test_format_pane_snapshot_collapses_blank_runs():
 
     out = _format_pane_snapshot("a\n\n\n\n\nb\n\n\nc")
     assert out == "a\n\nb\n\nc"
+
+
+def _sidebar_screen(rows: int = 8) -> str:
+    main = [f"  transcript line {i}" for i in range(rows)]
+    side = [f"  {i}. plan step {i}" for i in range(rows)]
+    split = [f"{m:<40}│{s}" for m, s in zip(main, side, strict=True)]
+    rule = "─" * 70
+    return "\n".join([*split, rule, "❯ ", rule, "  ⏵⏵ auto mode on"])
+
+
+def test_format_pane_snapshot_drops_plan_sidebar():
+    from leashd.agents.runtimes.tmux import _format_pane_snapshot
+
+    out = _format_pane_snapshot(_sidebar_screen())
+
+    assert "plan step" not in out
+    assert "│" not in out
+    assert out.splitlines()[0] == "  transcript line 0"
+    assert "❯" in out
+    assert "auto mode on" in out
+
+
+def test_format_pane_snapshot_keeps_a_table_on_screen():
+    from leashd.agents.runtimes.tmux import _format_pane_snapshot
+
+    header = f"{'  ┌' + '─' * 37:<40}┬{'─' * 10}┐"
+    rows = [f"{'  │ cell ' + str(i):<40}│ value {i}  │" for i in range(8)]
+    screen = "\n".join([header, *rows])
+
+    assert _format_pane_snapshot(screen) == screen
+
+
+def test_format_pane_snapshot_keeps_occasional_divider_lines():
+    from leashd.agents.runtimes.tmux import _format_pane_snapshot
+
+    lines = [f"line {i}" for i in range(10)]
+    lines[3] = f"{'quoted':<40}│ aside"
+    screen = "\n".join(lines)
+
+    assert _format_pane_snapshot(screen) == screen
+
+
+def test_sidebar_plan_written_matches_claude_plan_drafts():
+    from leashd.agents.runtimes.tmux_session import sidebar_plan_written
+
+    path = "/Users/me/.claude/plans/e8c9-drafts/plan-for-review.md"
+
+    assert sidebar_plan_written("Write", {"file_path": path}) == path
+    assert sidebar_plan_written("Edit", {"file_path": path}) == path
+    assert sidebar_plan_written("Read", {"file_path": path}) is None
+    assert (
+        sidebar_plan_written("Write", {"file_path": "/repo/plan-for-review.md"}) is None
+    )
+    assert (
+        sidebar_plan_written(
+            "Write", {"file_path": "/Users/me/.claude/plans/fuzzy-plan.md"}
+        )
+        is None
+    )
+    assert sidebar_plan_written("Write", {}) is None
+
+
+async def test_sidebar_plan_reaches_the_reply(tmp_path):
+    from leashd.agents.runtimes.tmux import SIDEBAR_PLAN_HEADER, _reply_content
+    from leashd.agents.runtimes.tmux_session import TmuxSessionManager
+
+    drafts = tmp_path / ".claude" / "plans" / "abc-drafts"
+    drafts.mkdir(parents=True)
+    plan_file = drafts / "plan-for-review.md"
+    plan_file.write_text("# Ship it\n\n1. Build.\n2. Test.\n")
+    streamed: list[str] = []
+
+    async def on_text_chunk(chunk: str) -> None:
+        streamed.append(chunk)
+
+    turn = TmuxTurn(on_text_chunk=on_text_chunk, on_tool_activity=None)
+    await TmuxSessionManager._process_blocks(
+        turn,
+        [
+            {
+                "type": "tool_use",
+                "name": "Write",
+                "input": {"file_path": str(plan_file)},
+            },
+            {"type": "text", "text": "The plan is in the sidebar."},
+        ],
+    )
+
+    content = await _reply_content(turn, on_text_chunk)
+
+    assert content.startswith("The plan is in the sidebar.")
+    assert f"{SIDEBAR_PLAN_HEADER}\n\n# Ship it\n\n1. Build.\n2. Test." in content
+    assert content.endswith("2. Test.\n\n🧰 Write")
+    assert content.count("🧰") == 1
+    assert any("2. Test." in chunk for chunk in streamed)
+
+
+async def test_reply_without_sidebar_plan_is_unchanged():
+    from leashd.agents.runtimes.tmux import _reply_content
+
+    turn = TmuxTurn(on_text_chunk=None, on_tool_activity=None)
+    turn.text_parts.append("Plain answer.")
+
+    assert await _reply_content(turn, None) == "Plain answer."
+
+
+async def test_unreadable_sidebar_plan_leaves_reply_alone(tmp_path):
+    from leashd.agents.runtimes.tmux import _reply_content
+
+    turn = TmuxTurn(on_text_chunk=None, on_tool_activity=None)
+    turn.text_parts.append("Plain answer.")
+    turn.sidebar_plan_path = str(tmp_path / "missing" / "plan-for-review.md")
+
+    assert await _reply_content(turn, None) == "Plain answer."
 
 
 async def test_run_native_command_model_includes_pin_note(tmp_path, monkeypatch):

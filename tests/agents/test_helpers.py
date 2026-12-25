@@ -14,6 +14,7 @@ from leashd.agents.runtimes._helpers import (
     build_agent_cli_args,
     build_append_system_prompt,
     describe_tool,
+    describe_wait,
     read_local_mcp_servers,
 )
 
@@ -322,10 +323,33 @@ class TestDescribeTool:
             ),
             ("Agent", {"description": "map"}, "map"),
             ("custom_tool", {"n": 1, "q": "first string"}, "first string"),
-            ("custom_tool", {"n": 1}, ""),
+            ("custom_tool", {"n": 1}, "custom_tool"),
+            ("ListAgents", {}, "ListAgents"),
+            ("TodoWrite", {"todos": []}, "TodoWrite"),
+            ("Bash", {"command": "  "}, "Bash"),
+            ("Yield", {}, "background work"),
         ]
         for name, tool_input, expected in cases:
             assert describe_tool(name, tool_input) == expected, name
+
+
+class TestDescribeWait:
+    @pytest.mark.parametrize(
+        ("work", "expected"),
+        [
+            ([], "background work"),
+            (["", " "], "background work"),
+            (["Run tests"], "Run tests"),
+            (["Run tests", "Watch rebuild"], "Watch rebuild; Run tests"),
+            (["A", "B", "C", "D"], "D; C +2 more"),
+            (["A", ""], "A +1 more"),
+        ],
+    )
+    def test_names_the_newest_work_first(self, work, expected):
+        assert describe_wait(work) == expected
+
+    def test_a_long_name_is_cut(self):
+        assert len(describe_wait(["x" * 200])) == 60
 
 
 _RECORD_ID = "01a1562b-d4a8-715e-967c-04e431a8ba0a"

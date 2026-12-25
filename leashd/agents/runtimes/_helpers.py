@@ -446,6 +446,10 @@ async def safe_callback(
         logger.warning(log_event, exc_info=True)
 
 
+UNNAMED_BACKGROUND_WORK = "background work"
+_WAIT_NAMES_SHOWN = 2
+
+
 def _mcp_tool_label(name: str) -> str:
     parts = name.split("__", 2)
     if len(parts) != 3 or parts[0] != "mcp" or not parts[1] or not parts[2]:
@@ -457,7 +461,21 @@ def _mcp_tool_label(name: str) -> str:
 
 
 def describe_tool(name: str, tool_input: dict[str, Any]) -> str:
-    """Return a brief human-readable description of a tool call."""
+    """Return a brief human-readable description of a tool call, never blank."""
+    return _describe_arguments(name, tool_input).strip() or name
+
+
+def describe_wait(work: list[str]) -> str:
+    """Name the background work a ``Yield`` call waits for, newest first."""
+    named = [truncate(label) for label in reversed(work) if label.strip()]
+    if not named:
+        return UNNAMED_BACKGROUND_WORK
+    shown = named[:_WAIT_NAMES_SHOWN]
+    more = len(work) - len(shown)
+    return "; ".join(shown) + (f" +{more} more" if more else "")
+
+
+def _describe_arguments(name: str, tool_input: dict[str, Any]) -> str:
     if name == "Bash":
         return truncate(tool_input.get("command", ""))
     if name in ("Read", "Write", "Edit"):
@@ -499,6 +517,8 @@ def describe_tool(name: str, tool_input: dict[str, Any]) -> str:
         return f"{subagent_type}: {desc}" if subagent_type else desc
     if name == "SendMessage":
         return truncate(str(tool_input.get("summary") or tool_input.get("to") or ""))
+    if name == "Yield":
+        return UNNAMED_BACKGROUND_WORK
     if name == "Monitor" and tool_input.get("description"):
         return truncate(str(tool_input["description"]))
     if name == "ScheduleWakeup" and tool_input.get("reason"):

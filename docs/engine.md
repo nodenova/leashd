@@ -63,34 +63,38 @@ sequenceDiagram
 
 ## Agent Modes
 
-leashd supports three agent modes per session: **default**, **plan**, and **auto** (plus special **test**, **merge**, and **task** modes activated by plugins).
+leashd supports four agent modes per session: **auto**, **edit**, **plan** and **default** (plus **merge** and **web**, which plugins activate; `/task` runs its phases in these same modes). New and `/clear`-reset sessions start in `LEASHD_DEFAULT_MODE`, which is `auto` unless you change it.
 
 - **default** — balanced mode; the agent decides whether to plan or implement directly
 - **plan** — the agent receives a system prompt instruction (`_PLAN_MODE_INSTRUCTION`) that tells it to explore and plan before implementing. When the agent calls `ExitPlanMode`, the user reviews the plan and decides how to proceed.
-- **auto** — the agent implements directly, with auto-approve enabled for Write and Edit
+- **edit** — the agent implements directly, with auto-approve enabled for Write and Edit
+- **auto** — Claude Code's own auto mode decides routine actions, and leashd's policy still denies or asks where a rule matches
 
 ```mermaid
 stateDiagram-v2
-    [*] --> default: Session created
+    [*] --> auto: Session created
+    auto --> default: /default command
+    default --> auto: /auto command
+    plan --> auto: /auto command
+    edit --> auto: /auto command
+    auto --> edit: /edit command
+    auto --> plan: /plan command
     default --> plan: /plan command
-    default --> auto: /edit command
-    default --> task: /task command
+    default --> edit: /edit command
     plan --> plan_review: Agent calls ExitPlanMode
-    plan_review --> auto: User approves (proceed/clean_proceed)
+    plan_review --> edit: User approves (proceed/clean_proceed)
     plan_review --> plan: User selects "adjust"
     plan --> plan: /plan command
-    auto --> plan: /plan command
-    plan --> auto: /edit command
-    auto --> auto: /edit command
+    edit --> plan: /plan command
+    plan --> edit: /edit command
+    edit --> edit: /edit command
     plan --> default: /default command
-    auto --> default: /default command
+    edit --> default: /default command
     default --> default: /default command
-    task --> task: TaskOrchestrator drives phases
-    task --> default: task completes/fails/cancelled
     plan --> [*]: /clear command
     auto --> [*]: /clear command
+    edit --> [*]: /clear command
     default --> [*]: /clear command
-    task --> [*]: /clear command
 ```
 
 ### Plan Review Flow
@@ -100,7 +104,7 @@ When `ExitPlanMode` is intercepted:
 1. Engine resolves plan content from: plan file on disk, cached Write/Edit content, streaming buffer, or fallback text
 2. `InteractionCoordinator.handle_plan_review()` sends the plan to the user with options
 3. User chooses: **proceed** (keep context), **clean proceed** (clear context, fresh start), **adjust** (send feedback, stay in plan mode)
-4. On proceed/clean_proceed, `_exit_plan_mode()` switches session to auto/edit mode and recursively calls `handle_message()` with an implementation prompt
+4. On proceed/clean_proceed, `_exit_plan_mode()` switches the session to edit mode and recursively calls `handle_message()` with an implementation prompt
 
 ### `_ToolCallbackState`
 
@@ -117,21 +121,29 @@ class _ToolCallbackState:
 
 ## Slash Commands
 
-The engine handles twelve commands via `handle_command()`:
+The engine handles these commands via `handle_command()`. Any other slash command is forwarded to the `claude` TUI.
 
 | Command | Effect |
 |---|---|
 | `/dir` | Switch working directory with inline keyboard buttons |
 | `/session` | List, switch, open, and terminate the conversations sharing one chat |
+| `/ws`, `/workspace` | Activate and manage multi-repo workspaces |
+| `/auto [text]` | Sets `session.mode = "auto"`, disables auto-approve. With text, starts agent immediately. |
 | `/plan [text]` | Sets `session.mode = "plan"`, disables auto-approve. With text, starts agent immediately. |
 | `/edit [text]` | Sets `session.mode = "edit"`, enables auto-approve for Write and Edit. With text, starts agent immediately. |
 | `/default` | Sets `session.mode = "default"`, disables auto-approve |
 | `/git <subcommand>` | Routes to `GitCommandHandler` for git operations with inline action buttons |
 | `/task <description>` | Emits `TASK_SUBMITTED`. `TaskOrchestrator` runs implement → verify (→ review) in `auto` mode. |
+| `/web <instruction>` | Emits `COMMAND_WEB`, which the web agent plugin picks up |
+| `/goal <condition>` | Sets a completion condition the agent works toward |
+| `/stop` | Stops all ongoing work and keeps the session |
+| `/resume` | Lists the directory's Claude Code conversations as buttons (`core/claude_history.py`), leaving out ones live in another chat. `/resume <id>` attaches one; `/resume <message>` reattaches the last one and sends the message |
+| `/screen` | Snapshot of the live pane, with a button per option of any picker on it |
 | `/cancel` | Cancels the active task in the current chat. Emits `MESSAGE_IN` with text="/cancel". |
 | `/tasks` | Lists tasks for the current chat — active first, then recent completed/failed. |
 | `/file <path>…` | Resolves paths through `core/file_delivery.py` (sandbox + credential gate + size ceiling) and uploads the survivors via `connector.send_file`. Globs expand; agents trigger the same path with a `[[leashd:file <path>]]` marker. |
-| `/clear` | Deactivates session (forces new session next message), drops mode and plugin auto-approve; your own "Approve all" taps stay until a directory or mode change |
+| `/effort [level]` | Stores the level on the session (`session.effort`, overlaid between workspace and task settings), passes it as `--effort` on every pane spawn, and moves a live pane, idle or mid-response, through claude's slider with `s` (session only). Never types `/effort <level>`, which saves the user's default in `~/.claude/settings.json` |
+| `/clear` | Resets the session so the next message starts fresh (`/resume` can bring the old conversation back), drops mode and plugin auto-approve; your own "Approve all" taps stay until a directory or mode change |
 | `/plugin [subcommand]` | Manage Claude Code plugins: list, show, add, remove, enable, disable |
 | `/status` | Returns current mode, message count, total cost, auto-approve status |
 
